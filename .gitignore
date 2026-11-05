@@ -1,0 +1,26 @@
+# Build output (host tests, CLI)
+bin/
+*.o
+*.a
+*.d
+
+# ESP-IDF / PlatformIO build output
+build/
+.pio/
+managed_components/
+sdkconfig.old
+
+# clangd
+.cache/
+compile_commands.json
+
+# Neovim and formatter leftovers
+*.swp
+*.swo
+*~
+.conform.*
+
+# Crash dumps
+core
+core.*
+vgcore.*

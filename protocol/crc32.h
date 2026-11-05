@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 /* CRC-32 (IEEE 802.3) of data[0..n). */
-static uint32_t crc32(const uint8_t *data, size_t n) {
+static inline uint32_t crc32(const uint8_t *data, size_t n) {
   uint32_t crc = 0xFFFFFFFF;
 
   for (size_t i = 0; i < n; i++) {
