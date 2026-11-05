@@ -5,7 +5,8 @@
 #define ESPM_MAX_PACKET 1400
 #define ESPM_HEADER_SIZE 10
 #define ESPM_CHECKSUM_SIZE 4
-#define ESPM_MAX_PAYLOAD (ESPM_MAX_PACKET - ESPM_HEADER_SIZE - ESPM_CHECKSUM_SIZE)
+#define ESPM_MAX_PAYLOAD                                                       \
+  (ESPM_MAX_PACKET - ESPM_HEADER_SIZE - ESPM_CHECKSUM_SIZE)
 
 enum espm_type {
   ESPM_INVALID,
@@ -28,7 +29,12 @@ enum espm_err {
   ESPM_ERR_SIZE,
   ESPM_ERR_LENGTH,
   ESPM_ERR_TYPE,
-  ESPM_ERR_CRC
+  ESPM_ERR_CRC,
+
+  ESPM_ERR_NAME,
+  ESPM_ERR_KIND,
+  ESPM_ERR_PAYLOAD,
+  ESPM_ERR_ENTRY
 };
 
 struct espm_packet {
