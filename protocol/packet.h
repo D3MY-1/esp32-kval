@@ -2,6 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define ESPM_PORT 28472
 #define ESPM_MAX_PACKET 1400
 #define ESPM_HEADER_SIZE 10
 #define ESPM_CHECKSUM_SIZE 4
