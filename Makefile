@@ -1,7 +1,7 @@
 CFLAGS = -std=c11 -Wall -Wextra -Iprotocol
 TEST_BIN = tests/bin
 
-TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload
+TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload $(TEST_BIN)/test_espm_core
 
 .PHONY: test clean
 
@@ -16,6 +16,11 @@ $(TEST_BIN)/test_packet: tests/test_packet.c protocol/packet.c protocol/*.h | $(
 
 $(TEST_BIN)/test_payload: tests/test_payload.c protocol/payload.c protocol/*.h | $(TEST_BIN)
 	$(CC) $(CFLAGS) -o $@ tests/test_payload.c protocol/payload.c
+
+ESPM_CORE = firmware/espm/espm_core.c protocol/packet.c protocol/payload.c
+
+$(TEST_BIN)/test_espm_core: tests/test_espm_core.c $(ESPM_CORE) firmware/espm/*.h protocol/*.h | $(TEST_BIN)
+	$(CC) $(CFLAGS) -o $@ tests/test_espm_core.c $(ESPM_CORE)
 
 $(TEST_BIN):
 	mkdir -p $@
