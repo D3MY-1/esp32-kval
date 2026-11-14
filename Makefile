@@ -3,7 +3,7 @@ TEST_BIN = tests/bin
 
 TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload $(TEST_BIN)/test_espm_core
 
-.PHONY: test clean
+.PHONY: test cli clean
 
 test: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
@@ -22,8 +22,13 @@ ESPM_CORE = firmware/espm/espm_core.c protocol/packet.c protocol/payload.c
 $(TEST_BIN)/test_espm_core: tests/test_espm_core.c $(ESPM_CORE) firmware/espm/*.h protocol/*.h | $(TEST_BIN)
 	$(CC) $(CFLAGS) -o $@ tests/test_espm_core.c $(ESPM_CORE)
 
-$(TEST_BIN):
+cli: bin/espm
+
+bin/espm: cli/main.c protocol/packet.c protocol/payload.c protocol/*.h | bin
+	$(CC) $(CFLAGS) -o $@ cli/main.c protocol/packet.c protocol/payload.c
+
+$(TEST_BIN) bin:
 	mkdir -p $@
 
 clean:
-	rm -rf $(TEST_BIN)
+	rm -rf $(TEST_BIN) bin
