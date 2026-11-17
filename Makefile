@@ -3,9 +3,9 @@ TEST_BIN = tests/bin
 
 TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload $(TEST_BIN)/test_espm_core
 
-.PHONY: test cli clean
+.PHONY: test check-espm-h cli clean
 
-test: $(TESTS)
+test: $(TESTS) check-espm-h
 	@for t in $(TESTS); do ./$$t || exit 1; done
 
 $(TEST_BIN)/test_crc32: tests/crc32.c protocol/crc32.h | $(TEST_BIN)
@@ -16,6 +16,11 @@ $(TEST_BIN)/test_packet: tests/test_packet.c protocol/packet.c protocol/*.h | $(
 
 $(TEST_BIN)/test_payload: tests/test_payload.c protocol/payload.c protocol/*.h | $(TEST_BIN)
 	$(CC) $(CFLAGS) -o $@ tests/test_payload.c protocol/payload.c
+
+# espm.h must build on its own: no -Iprotocol, warnings are errors, and
+# nothing is linked because the API has no bodies on the host.
+check-espm-h: tests/test_espm_h.c firmware/espm/espm.h protocol/espm_types.h
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsyntax-only tests/test_espm_h.c
 
 ESPM_CORE = firmware/espm/espm_core.c protocol/packet.c protocol/payload.c
 
