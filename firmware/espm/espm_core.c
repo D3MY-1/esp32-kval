@@ -12,9 +12,9 @@ enum espm_err espm_device_init(struct espm_device *dev, const char *name,
   }
 
   memset(dev, 0, sizeof(*dev));
-  dev->announce.name = n;
-  memcpy(dev->announce.id, id, ESPM_ID_SIZE);
-  dev->announce.fw_version = fw_version;
+  dev->name = n;
+  memcpy(dev->id, id, ESPM_ID_SIZE);
+  dev->fw_version = fw_version;
   return ESPM_ERR_OK;
 }
 
@@ -29,15 +29,16 @@ static bool kind_type_valid(enum espm_kind_type kind,
   return kind == ESPM_KIND_COMMAND || type != ESPM_VALUE_NONE;
 }
 
-static const struct espm_entry *find_entry(const struct espm_device *dev,
-                                           const struct espm_name *name,
-                                           enum espm_kind_type kind) {
-  const struct espm_announce *a = &dev->announce;
-  for (uint8_t i = 0; i < a->entry_count; i++) {
-    const struct espm_entry *e = &a->entries[i];
+static const struct espm_item *find_entry(const struct espm_device *dev,
+                                          const struct espm_name *name,
+                                          enum espm_kind_type kind) {
+
+  for (uint8_t i = 0; i < dev->item_count; i++) {
+    const struct espm_item *item = &dev->items[i];
+    const struct espm_entry *e = &item->entry;
     if (e->kind == kind && e->name.len == name->len &&
         memcmp(e->name.value, name->value, name->len) == 0) {
-      return e;
+      return item;
     }
   }
   return NULL;
@@ -53,12 +54,11 @@ enum espm_err espm_device_add(struct espm_device *dev, const char *name,
   if (!kind_type_valid(kind, type)) {
     return ESPM_ERR_KIND;
   }
-  struct espm_announce *a = &dev->announce;
-  if (a->entry_count >= ESPM_MAX_ENTRIES || find_entry(dev, &n, kind)) {
+  if (dev->item_count >= ESPM_MAX_ENTRIES || find_entry(dev, &n, kind)) {
     return ESPM_ERR_ENTRY;
   }
 
-  struct espm_entry *e = &a->entries[a->entry_count++];
+  struct espm_entry *e = &dev->items[dev->item_count++].entry;
   e->name = n;
   e->kind = kind;
   e->type = type;
@@ -67,9 +67,25 @@ enum espm_err espm_device_add(struct espm_device *dev, const char *name,
 
 static bool build_announce(const struct espm_device *dev,
                            struct espm_packet *pkt) {
+
+  struct writer write = {
+      .buf = pkt->payload, .len = ESPM_MAX_PAYLOAD, .pos = 0};
+
+  if (!espm_announce_head_write(&write, &dev->name, dev->id, dev->fw_version,
+                                dev->item_count)) {
+    return false;
+  }
+
   pkt->type = ESPM_ANNOUNCE;
-  return espm_announce_encode(&dev->announce, pkt->payload, ESPM_MAX_PAYLOAD,
-                              &pkt->length) == ESPM_ERR_OK;
+
+  for (int i = 0; i < dev->item_count; i++) {
+    if (!espm_entry_write(&write, &dev->items[i].entry)) {
+      return false;
+    }
+  }
+
+  pkt->length = (uint16_t)write.pos;
+  return true;
 }
 
 size_t espm_handle(struct espm_device *dev, const uint8_t *in, size_t in_len,

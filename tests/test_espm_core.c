@@ -75,19 +75,19 @@ static bool reply_is_announce(size_t len, uint16_t seq) {
 }
 
 static bool announce_matches_device(void) {
-  if (ann.name.len != dev.announce.name.len ||
-      strcmp(ann.name.value, dev.announce.name.value) != 0 ||
-      memcmp(ann.id, dev.announce.id, ESPM_ID_SIZE) != 0 ||
-      ann.fw_version.major != dev.announce.fw_version.major ||
-      ann.fw_version.minor != dev.announce.fw_version.minor ||
-      ann.fw_version.patch != dev.announce.fw_version.patch ||
-      ann.entry_count != dev.announce.entry_count) {
+  if (ann.name.len != dev.name.len ||
+      strcmp(ann.name.value, dev.name.value) != 0 ||
+      memcmp(ann.id, dev.id, ESPM_ID_SIZE) != 0 ||
+      ann.fw_version.major != dev.fw_version.major ||
+      ann.fw_version.minor != dev.fw_version.minor ||
+      ann.fw_version.patch != dev.fw_version.patch ||
+      ann.entry_count != dev.item_count) {
     return false;
   }
-  for (int i = 0; i < dev.announce.entry_count; i++) {
-    if (strcmp(ann.entries[i].name.value, dev.announce.entries[i].name.value) != 0 ||
-        ann.entries[i].kind != dev.announce.entries[i].kind ||
-        ann.entries[i].type != dev.announce.entries[i].type) {
+  for (int i = 0; i < dev.item_count; i++) {
+    if (strcmp(ann.entries[i].name.value, dev.items[i].entry.name.value) != 0 ||
+        ann.entries[i].kind != dev.items[i].entry.kind ||
+        ann.entries[i].type != dev.items[i].entry.type) {
       return false;
     }
   }
@@ -98,22 +98,22 @@ static bool announce_matches_device(void) {
 
 static void test_init(void) {
   CHECK_ERR(espm_device_init(&dev, "robot-1", ID, FW), ESPM_ERR_OK);
-  CHECK(dev.announce.name.len == 7);
-  CHECK(strcmp(dev.announce.name.value, "robot-1") == 0);
-  CHECK(memcmp(dev.announce.id, ID, ESPM_ID_SIZE) == 0);
-  CHECK(dev.announce.fw_version.major == 1 && dev.announce.fw_version.minor == 2 &&
-        dev.announce.fw_version.patch == 3);
-  CHECK(dev.announce.entry_count == 0);
+  CHECK(dev.name.len == 7);
+  CHECK(strcmp(dev.name.value, "robot-1") == 0);
+  CHECK(memcmp(dev.id, ID, ESPM_ID_SIZE) == 0);
+  CHECK(dev.fw_version.major == 1 && dev.fw_version.minor == 2 &&
+        dev.fw_version.patch == 3);
+  CHECK(dev.item_count == 0);
 
   /* init clears entries left from before */
   espm_device_add(&dev, "stop", ESPM_KIND_COMMAND, ESPM_VALUE_NONE);
   CHECK_ERR(espm_device_init(&dev, "robot-2", ID, FW), ESPM_ERR_OK);
-  CHECK(dev.announce.entry_count == 0);
+  CHECK(dev.item_count == 0);
 
   /* 32 characters accepted, 33 rejected */
   CHECK_ERR(espm_device_init(&dev, "abcdefghijklmnopqrstuvwxyz012345", ID, FW),
             ESPM_ERR_OK);
-  CHECK(dev.announce.name.len == 32);
+  CHECK(dev.name.len == 32);
   CHECK_ERR(espm_device_init(&dev, "abcdefghijklmnopqrstuvwxyz0123456", ID, FW),
             ESPM_ERR_NAME);
 }

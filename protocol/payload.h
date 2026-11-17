@@ -2,6 +2,7 @@
 
 #include "espm_types.h"
 #include "packet.h"
+#include "wire.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -53,3 +54,13 @@ enum espm_err espm_announce_encode(const struct espm_announce *announce,
 
 enum espm_err espm_announce_decode(struct espm_announce *announce,
                                    const uint8_t *buf, size_t len);
+
+/* The write functions add one piece to a payload. They return false if it's
+ * invalid or doesn't fit. */
+bool espm_announce_head_write(struct writer *w, const struct espm_name *name,
+                              const uint8_t id[ESPM_ID_SIZE],
+                              struct espm_fw_version fw, uint8_t entry_count);
+
+bool espm_name_write(struct writer *w, const struct espm_name *name);
+
+bool espm_entry_write(struct writer *w, const struct espm_entry *entry);

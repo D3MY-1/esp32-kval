@@ -9,9 +9,39 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* One command, config or telemetry entry, and what we need to use it. */
+struct espm_item {
+  struct espm_entry entry;
+  union {
+    struct {
+      espm_command_fn fn;
+      void *ctx;
+    } command;
+    struct {
+      void *ptr;
+      union {
+        struct {
+          int32_t min, max;
+        } i;
+        struct {
+          float min, max;
+        } f;
+        size_t max_len;
+      } limit;
+    } config;
+    struct {
+      const void *ptr;
+    } telemetry;
+  } u;
+};
+
 /* Everything we know about this device. */
 struct espm_device {
-  struct espm_announce announce;
+  struct espm_name name;
+  uint8_t id[ESPM_ID_SIZE];
+  struct espm_fw_version fw_version;
+  uint8_t item_count;
+  struct espm_item items[ESPM_MAX_ENTRIES];
 };
 
 /* Start here. Clears dev and sets its name, ID and firmware version. */
