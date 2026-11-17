@@ -1,4 +1,5 @@
 #pragma once
+#include "espm_types.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -21,21 +22,6 @@ enum espm_type {
   ESPM_TELEMETRY_GET,
   ESPM_TELEMETRY,
   ESPM_ACK
-};
-
-enum espm_err {
-  ESPM_ERR_OK,
-  ESPM_ERR_MAGIC,
-  ESPM_ERR_VERSION,
-  ESPM_ERR_SIZE,
-  ESPM_ERR_LENGTH,
-  ESPM_ERR_TYPE,
-  ESPM_ERR_CRC,
-
-  ESPM_ERR_NAME,
-  ESPM_ERR_KIND,
-  ESPM_ERR_PAYLOAD,
-  ESPM_ERR_ENTRY
 };
 
 struct espm_packet {

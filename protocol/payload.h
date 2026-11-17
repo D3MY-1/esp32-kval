@@ -1,5 +1,6 @@
 #pragma once
 
+#include "espm_types.h"
 #include "packet.h"
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,16 +10,6 @@
 #define ESPM_MAX_NAME 32
 
 #define ESPM_ID_SIZE 6
-
-enum espm_value_type {
-  ESPM_VALUE_NONE,
-  ESPM_VALUE_INT,
-  ESPM_VALUE_FLOAT,
-  ESPM_VALUE_STRING,
-  ESPM_VALUE_BOOL,
-
-  ESPM_VALUE_COUNT
-};
 
 enum espm_kind_type {
   ESPM_KIND_NONE,
@@ -32,12 +23,6 @@ enum espm_kind_type {
 struct espm_name {
   uint8_t len;
   char value[ESPM_MAX_NAME + 1];
-};
-
-struct espm_fw_version {
-  uint8_t major;
-  uint8_t minor;
-  uint8_t patch;
 };
 
 struct espm_entry {
