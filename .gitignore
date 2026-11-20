@@ -25,3 +25,6 @@ firmware/.clangd
 core
 core.*
 vgcore.*
+
+# WiFi credentials (copy wifi_secrets.example.h and fill in)
+firmware/demo/src/wifi_secrets.h
