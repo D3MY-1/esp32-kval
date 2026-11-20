@@ -15,7 +15,10 @@ enum espm_err {
   ESPM_ERR_NAME,
   ESPM_ERR_KIND,
   ESPM_ERR_PAYLOAD,
-  ESPM_ERR_ENTRY
+  ESPM_ERR_ENTRY,
+
+  ESPM_ERR_STATE,
+  ESPM_ERR_UNEXP
 };
 
 /* Status in an ACK. The numbers go into the packet, so don't change them. */
