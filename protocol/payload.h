@@ -32,6 +32,29 @@ struct espm_entry {
   enum espm_value_type type;
 };
 
+#define ESPM_MAX_STRING 64
+
+struct espm_string {
+  uint8_t len;
+  char value[ESPM_MAX_STRING + 1];
+};
+
+struct espm_value {
+  enum espm_value_type type;
+  union {
+    int32_t i;
+    float f;
+    bool b;
+    struct espm_string s;
+  } u;
+};
+
+/* A name and its value, like "speed" and 10. */
+struct espm_named_value {
+  struct espm_name name;
+  struct espm_value value;
+};
+
 struct espm_announce {
   struct espm_name name;
   uint8_t id[ESPM_ID_SIZE];
@@ -64,3 +87,25 @@ bool espm_announce_head_write(struct writer *w, const struct espm_name *name,
 bool espm_name_write(struct writer *w, const struct espm_name *name);
 
 bool espm_entry_write(struct writer *w, const struct espm_entry *entry);
+
+/* Text is 0-64 printable ASCII characters, spaces allowed. */
+bool espm_string_valid(const char *str, uint8_t len);
+
+/* Copies str into out if it's valid text. */
+enum espm_err espm_string_set(struct espm_string *out, const char *str);
+
+/* NaN and infinity are not valid. */
+bool espm_value_valid(const struct espm_value *value);
+
+bool espm_value_write(struct writer *w, const struct espm_value *value);
+
+/* Reads one value. Returns false if it's broken. */
+bool espm_value_read(struct reader *r, struct espm_value *value);
+
+/* For COMMAND, CONFIG_VALUE and CONFIG_SET. */
+enum espm_err espm_named_value_encode(const struct espm_named_value *nv,
+                                      uint8_t *buf, size_t buf_size,
+                                      uint16_t *out_len);
+
+enum espm_err espm_named_value_decode(struct espm_named_value *nv,
+                                      const uint8_t *buf, size_t len);

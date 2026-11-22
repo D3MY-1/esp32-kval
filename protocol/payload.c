@@ -1,6 +1,7 @@
 #include "payload.h"
 #include "packet.h"
 #include "wire.h"
+#include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -160,6 +161,166 @@ enum espm_err espm_announce_decode(struct espm_announce *announce,
     if (!entry_read(&read, &announce->entries[i])) {
       return ESPM_ERR_PAYLOAD;
     }
+  }
+
+  if (read.pos != len) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  return ESPM_ERR_OK;
+}
+
+bool espm_string_valid(const char *str, uint8_t len) {
+  if (len > ESPM_MAX_STRING) {
+    return false;
+  }
+
+  for (uint8_t i = 0; i < len; i++) {
+    uint8_t c = (uint8_t)str[i];
+
+    if (c < 0x20 || c > 0x7E) {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum espm_err espm_string_set(struct espm_string *out, const char *str) {
+  size_t len = strlen(str);
+
+  if (len > ESPM_MAX_STRING || !espm_string_valid(str, (uint8_t)len)) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  memcpy(out->value, str, len);
+
+  out->value[len] = '\0';
+  out->len = (uint8_t)len;
+  return ESPM_ERR_OK;
+}
+
+bool espm_value_valid(const struct espm_value *value) {
+  switch (value->type) {
+  case ESPM_VALUE_NONE:
+  case ESPM_VALUE_INT:
+  case ESPM_VALUE_BOOL:
+    return true;
+  case ESPM_VALUE_FLOAT:
+    return isfinite(value->u.f);
+  case ESPM_VALUE_STRING:
+    return espm_string_valid(value->u.s.value, value->u.s.len);
+  default:
+    return false;
+  }
+}
+
+bool espm_value_write(struct writer *w, const struct espm_value *value) {
+
+  if (!espm_value_valid(value) || !wr_u8(w, (uint8_t)value->type)) {
+    return false;
+  }
+
+  uint32_t bits;
+
+  switch (value->type) {
+  case ESPM_VALUE_NONE:
+    return true;
+  case ESPM_VALUE_INT:
+    return wr_u32(w, (uint32_t)value->u.i);
+  case ESPM_VALUE_FLOAT:
+    memcpy(&bits, &value->u.f, sizeof bits);
+    return wr_u32(w, bits);
+  case ESPM_VALUE_BOOL:
+    return wr_u8(w, value->u.b ? 1 : 0);
+  case ESPM_VALUE_STRING:
+    return wr_u8(w, value->u.s.len) &&
+           wr_bytes(w, (const uint8_t *)value->u.s.value, value->u.s.len);
+  default:
+    return false;
+  }
+}
+
+static bool string_read(struct reader *r, struct espm_string *s) {
+
+  s->len = 0;
+
+  uint8_t len = 0;
+
+  if (!rd_u8(r, &len) || len > ESPM_MAX_STRING) {
+    return false;
+  }
+
+  if (!rd_bytes(r, (uint8_t *)s->value, len) ||
+      !espm_string_valid(s->value, len)) {
+    return false;
+  }
+
+  s->len = len;
+  s->value[len] = '\0';
+  return true;
+}
+
+bool espm_value_read(struct reader *r, struct espm_value *value) {
+  uint8_t type, b;
+  uint32_t bits;
+
+  if (!rd_u8(r, &type) || type >= ESPM_VALUE_COUNT) {
+    return false;
+  }
+
+  value->type = type;
+
+  switch (value->type) {
+  case ESPM_VALUE_NONE:
+    return true;
+  case ESPM_VALUE_INT:
+    if (!rd_u32(r, &bits)) {
+      return false;
+    }
+    value->u.i = (int32_t)bits;
+    return true;
+  case ESPM_VALUE_FLOAT:
+    if (!rd_u32(r, &bits)) {
+      return false;
+    }
+    memcpy(&value->u.f, &bits, sizeof bits);
+    return isfinite(value->u.f);
+  case ESPM_VALUE_BOOL:
+    if (!rd_u8(r, &b) || b > 1) {
+      return false;
+    }
+    value->u.b = b == 1;
+    return true;
+  case ESPM_VALUE_STRING:
+    return string_read(r, &value->u.s);
+  default:
+    return false;
+  }
+}
+
+enum espm_err espm_named_value_encode(const struct espm_named_value *nv,
+                                      uint8_t *buf, size_t buf_size,
+                                      uint16_t *out_len) {
+
+  *out_len = 0;
+
+  struct writer write = {.buf = buf, .len = buf_size, .pos = 0};
+
+  if (!espm_name_write(&write, &nv->name) ||
+      !espm_value_write(&write, &nv->value)) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  *out_len = (uint16_t)write.pos;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_named_value_decode(struct espm_named_value *nv,
+                                      const uint8_t *buf, size_t len) {
+  struct reader read = {.buf = buf, .len = len, .pos = 0};
+
+  if (!name_read(&read, &nv->name) || !espm_value_read(&read, &nv->value)) {
+    return ESPM_ERR_PAYLOAD;
   }
 
   if (read.pos != len) {
