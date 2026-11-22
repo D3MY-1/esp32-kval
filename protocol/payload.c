@@ -329,3 +329,31 @@ enum espm_err espm_named_value_decode(struct espm_named_value *nv,
 
   return ESPM_ERR_OK;
 }
+
+enum espm_err espm_ack_encode(enum espm_status status, uint8_t *buf,
+                              size_t buf_size, uint16_t *out_len) {
+
+  *out_len = 0;
+
+  struct writer write = {.buf = buf, .len = buf_size, .pos = 0};
+
+  if (status >= ESPM_STATUS_COUNT || !wr_u8(&write, (uint8_t)status)) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  *out_len = (uint16_t)write.pos;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_ack_decode(enum espm_status *status, const uint8_t *buf,
+                              size_t len) {
+  struct reader read = {.buf = buf, .len = len, .pos = 0};
+  uint8_t s;
+
+  if (len != 1 || !rd_u8(&read, &s) || s >= ESPM_STATUS_COUNT) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  *status = s;
+  return ESPM_ERR_OK;
+}

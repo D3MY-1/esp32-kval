@@ -138,6 +138,17 @@ static void test_encode_exact_bytes(void) {
   CHECK(memcmp(out, small_bytes, sizeof(small_bytes)) == 0);
 }
 
+/* ---- writers ---- */
+
+static bool untouched_from(size_t from) {
+  for (size_t i = from; i < sizeof(out); i++) {
+    if (out[i] != 0xEE) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /* ---- espm_announce_decode ---- */
 
 /* Anything cut short must fail. */
@@ -176,7 +187,7 @@ static void test_roundtrip_max(void) {
   CHECK(ann.entries[ESPM_MAX_ENTRIES - 1].name.value[ESPM_MAX_NAME] == '\0');
 }
 
-/* ==== string and typed values, named value ==== */
+/* ==== string and typed values, named value, ACK ==== */
 
 static void put_u32(uint8_t *b, size_t *pos, uint32_t v) {
   put_u8(b, pos, (uint8_t)(v >> 24));
@@ -349,6 +360,32 @@ static void test_decode_bad_values(void) {
             ESPM_ERR_PAYLOAD);
 }
 
+/* ---- ACK ---- */
+
+static const struct {
+  enum espm_status status;
+  uint8_t byte;
+} status_bytes[] = {
+    {ESPM_STATUS_OK, 0},          {ESPM_STATUS_UNKNOWN_COMMAND, 1},
+    {ESPM_STATUS_UNKNOWN_KEY, 2}, {ESPM_STATUS_BAD_TYPE, 3},
+    {ESPM_STATUS_BAD_VALUE, 4},   {ESPM_STATUS_HANDLER_FAILED, 5},
+};
+#define STATUS_BYTE_COUNT (sizeof(status_bytes) / sizeof(status_bytes[0]))
+
+static void test_ack_encode_bytes(void) {
+  CHECK(STATUS_BYTE_COUNT == ESPM_STATUS_COUNT);
+
+  for (size_t i = 0; i < STATUS_BYTE_COUNT; i++) {
+    uint16_t n = 0xBEEF;
+    memset(out, 0xEE, sizeof(out));
+    CHECK_ERR(espm_ack_encode(status_bytes[i].status, out, sizeof(out), &n),
+              ESPM_ERR_OK);
+    CHECK(n == 1);
+    CHECK(out[0] == status_bytes[i].byte);
+    CHECK(untouched_from(1));
+  }
+}
+
 int main(void) {
 
   test_encode_exact_bytes();
@@ -364,6 +401,8 @@ int main(void) {
 
   test_named_value_decode_truncated();
   test_decode_bad_values();
+
+  test_ack_encode_bytes();
 
   printf("test_payload: %d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
