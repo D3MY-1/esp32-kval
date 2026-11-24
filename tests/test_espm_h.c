@@ -12,8 +12,7 @@ static char label[16];
 
 static enum espm_status on_move(const struct espm_value *arg, void *ctx) {
   (void)ctx;
-  (void)arg;
-  return ESPM_STATUS_OK;
+  return arg->u.i > 0 ? ESPM_STATUS_OK : ESPM_STATUS_BAD_VALUE;
 }
 
 int main(void) {

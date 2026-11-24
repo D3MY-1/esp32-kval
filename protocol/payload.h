@@ -32,23 +32,6 @@ struct espm_entry {
   enum espm_value_type type;
 };
 
-#define ESPM_MAX_STRING 64
-
-struct espm_string {
-  uint8_t len;
-  char value[ESPM_MAX_STRING + 1];
-};
-
-struct espm_value {
-  enum espm_value_type type;
-  union {
-    int32_t i;
-    float f;
-    bool b;
-    struct espm_string s;
-  } u;
-};
-
 /* A name and its value, like "speed" and 10. */
 struct espm_named_value {
   struct espm_name name;

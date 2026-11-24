@@ -1,5 +1,8 @@
 #pragma once
 
+/* Types used by everything, including espm.h. */
+
+#include <stdbool.h>
 #include <stdint.h>
 
 /* What the library and protocol functions return. */
@@ -50,7 +53,25 @@ struct espm_fw_version {
   uint8_t patch;
 };
 
-struct espm_value;
+/* Without the NUL at the end. */
+#define ESPM_MAX_STRING 64
+
+/* Text value. It ends with NUL, but only len bytes are sent. */
+struct espm_string {
+  uint8_t len;
+  char value[ESPM_MAX_STRING + 1];
+};
+
+/* A command argument, config value or telemetry value. */
+struct espm_value {
+  enum espm_value_type type;
+  union {
+    int32_t i;
+    float f;
+    bool b;
+    struct espm_string s;
+  } u;
+};
 
 /* Function for a command. arg is NULL if the command has no argument. */
 typedef enum espm_status (*espm_command_fn)(const struct espm_value *arg,

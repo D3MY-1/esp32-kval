@@ -50,7 +50,7 @@ enum espm_err espm_on_command(const char *name, enum espm_value_type arg_type,
     return ESPM_ERR_STATE;
   }
 
-  return espm_device_add(&s_dev, name, ESPM_KIND_COMMAND, arg_type);
+  return espm_device_add_command(&s_dev, name, arg_type, fn, ctx);
 }
 enum espm_err espm_config_int(const char *name, int32_t *v, int32_t min,
                               int32_t max) {
@@ -109,7 +109,7 @@ static uint8_t s_out[ESPM_MAX_PACKET];
 
 static void espm_task(void *arg) {
   (void)arg;
-  bool stack_logged = false;
+  unsigned stack_low = ESPM_TASK_STACK;
   ESP_LOGI(TAG, "listening on udp port %d", ESPM_PORT);
 
   for (;;) {
@@ -123,16 +123,21 @@ static void espm_task(void *arg) {
       continue;
     }
 
-    size_t len = espm_handle(&s_dev, s_in, (size_t)n, s_out, sizeof s_out);
+    uint32_t sender =
+        espm_sender(ntohl(from.sin_addr.s_addr), ntohs(from.sin_port));
+    size_t len =
+        espm_handle(&s_dev, sender, s_in, (size_t)n, s_out, sizeof s_out);
     if (len > 0 &&
         sendto(s_fd, s_out, len, 0, (struct sockaddr *)&from, fromlen) < 0) {
       ESP_LOGW(TAG, "sendto failed: errno %d", errno);
     }
 
-    if (!stack_logged) {
-      ESP_LOGI(TAG, "stack free after first packet: %u of %d bytes",
-               (unsigned)uxTaskGetStackHighWaterMark(NULL), ESPM_TASK_STACK);
-      stack_logged = true;
+    /* Log each new low, to check that ESPM_TASK_STACK is big enough. */
+    unsigned free_now = (unsigned)uxTaskGetStackHighWaterMark(NULL);
+    if (free_now < stack_low) {
+      ESP_LOGI(TAG, "stack free low: %u of %d bytes", free_now,
+               ESPM_TASK_STACK);
+      stack_low = free_now;
     }
   }
 }
