@@ -4,6 +4,7 @@
 #include "espm.h"
 #include "wifi_secrets.h"
 
+#include "driver/gpio.h"
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
@@ -18,24 +19,75 @@
 
 #define GOT_IP_BIT BIT0
 
+/* The blue LED on ESP32 DevKit boards. */
+#define LED_GPIO GPIO_NUM_2
+#define BLINK_MAX 50
+#define BLINK_HALF_MS 200
+
 static const char *TAG = "demo";
 
 static EventGroupHandle_t s_wifi_events;
+static TaskHandle_t s_led_task;
 
 /* Telemetry values. The library reads them when someone asks. */
 static int32_t s_uptime_s;
+
+/* What we send to the LED task: a blink count, or LED_SET plus 1 (on) or 0
+ * (off). */
+#define LED_SET (1u << 31)
 
 /* Command handlers. Keep them short, so they only message the LED task. */
 static enum espm_status led_on(const struct espm_value *arg, void *ctx) {
   (void)arg;
   (void)ctx;
+  xTaskNotify(s_led_task, LED_SET | 1, eSetValueWithOverwrite);
   return ESPM_STATUS_OK;
 }
 
 static enum espm_status led_off(const struct espm_value *arg, void *ctx) {
   (void)arg;
   (void)ctx;
+  xTaskNotify(s_led_task, LED_SET | 0, eSetValueWithOverwrite);
   return ESPM_STATUS_OK;
+}
+
+static enum espm_status blink(const struct espm_value *arg, void *ctx) {
+  (void)ctx;
+  if (arg->u.i < 1 || arg->u.i > BLINK_MAX) {
+    return ESPM_STATUS_BAD_VALUE;
+  }
+  xTaskNotify(s_led_task, (uint32_t)arg->u.i, eSetValueWithOverwrite);
+  return ESPM_STATUS_OK;
+}
+
+/* Controls the LED. A new command stops the current blinking. */
+static void led_task(void *arg) {
+  (void)arg;
+  uint32_t left = 0; /* on and off steps left */
+
+  for (;;) {
+    uint32_t msg;
+    TickType_t wait = left > 0 ? pdMS_TO_TICKS(BLINK_HALF_MS) : portMAX_DELAY;
+    if (xTaskNotifyWait(0, 0, &msg, wait) == pdTRUE) {
+      if (msg & LED_SET) {
+        left = 0;
+        gpio_set_level(LED_GPIO, msg & 1);
+      } else {
+        left = msg * 2; /* on + off for each blink */
+        gpio_set_level(LED_GPIO, 0);
+      }
+      continue;
+    }
+    left--; /* odd = on, so it ends off */
+    gpio_set_level(LED_GPIO, left % 2);
+  }
+}
+
+static void led_init(void) {
+  gpio_reset_pin(LED_GPIO);
+  gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
+  gpio_set_level(LED_GPIO, 0);
+  xTaskCreate(led_task, "led", 2048, NULL, 4, &s_led_task);
 }
 
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id,
@@ -93,6 +145,7 @@ static void wifi_connect(void) {
 }
 
 void app_main(void) {
+  led_init();
   wifi_connect();
 
   enum espm_err err = espm_init("demo-1", (struct espm_fw_version){0, 1, 0});
@@ -101,6 +154,9 @@ void app_main(void) {
   }
   if (err == ESPM_ERR_OK) {
     err = espm_on_command("led_off", ESPM_VALUE_NONE, led_off, NULL);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_on_command("blink", ESPM_VALUE_INT, blink, NULL);
   }
   if (err == ESPM_ERR_OK) {
     err = espm_telemetry_int("uptime_s", &s_uptime_s);
