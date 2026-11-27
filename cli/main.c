@@ -45,13 +45,16 @@ static long now_ms(void) {
 static void usage(void) {
   fprintf(stderr,
           "usage: espm discover [broadcast-address]\n"
-          "       espm send [-t none|int|float|bool|string] <ip> <command> "
+          "       espm send [-t none|int|float|bool|string] <target> <command> "
           "[value]\n"
           "       espm ls\n"
           "\n"
+          "<target> is an IPv4 address or a device name from the cache\n"
+          "(espm discover fills it, espm ls shows it).\n"
           "send: the value is parsed by the type the device announces for the\n"
           "command; -t skips that lookup and sends the value with this type.\n"
-          "exit codes: 0 OK, 1 usage, 2 no reply, 3 ACK with an error status\n");
+          "exit codes: 0 OK, 1 usage, 2 no reply or device not found,\n"
+          "3 ACK with an error status\n");
 }
 
 static const char *const status_names[ESPM_STATUS_COUNT] = {
@@ -76,19 +79,6 @@ static bool fill_addr(const char *ip, struct sockaddr_in *dst) {
   dst->sin_family = AF_INET;
   dst->sin_port = htons(ESPM_PORT);
   return inet_pton(AF_INET, ip, &dst->sin_addr) == 1;
-}
-
-static int open_target(const char *ip, struct sockaddr_in *dst) {
-  if (!fill_addr(ip, dst)) {
-    fprintf(stderr, "bad address: %s\n", ip);
-    return -1;
-  }
-
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
-  }
-  return fd;
 }
 
 /* Sends a request and waits for the reply. Tries up to 4 times with the same
@@ -216,9 +206,8 @@ static bool parse_value(enum espm_value_type type, const char *text,
   }
 }
 
-static int lookup_arg_type(int fd, const struct sockaddr_in *dst,
-                           uint16_t seq, const char *command,
-                           const char *value, enum espm_value_type *type) {
+static int identify(int fd, const struct sockaddr_in *dst, uint16_t seq,
+                    struct espm_announce *ann) {
   struct espm_packet req = {.type = ESPM_IDENTIFY, .seq = seq, .length = 0};
   struct espm_packet resp;
   int rc = request(fd, dst, &req, ESPM_ANNOUNCE, &resp);
@@ -226,25 +215,27 @@ static int lookup_arg_type(int fd, const struct sockaddr_in *dst,
     return rc;
   }
 
-  static struct espm_announce ann;
   if (resp.type != ESPM_ANNOUNCE ||
-      espm_announce_decode(&ann, resp.payload, resp.length) != ESPM_ERR_OK) {
+      espm_announce_decode(ann, resp.payload, resp.length) != ESPM_ERR_OK) {
     fprintf(stderr, "bad IDENTIFY reply\n");
     return EXIT_NO_REPLY;
   }
+  return EXIT_OK;
+}
 
-  for (int i = 0; i < ann.entry_count; i++) {
-    const struct espm_entry *e = &ann.entries[i];
+static enum espm_value_type command_arg_type(const struct espm_announce *ann,
+                                             const char *command,
+                                             const char *value) {
+  for (int i = 0; i < ann->entry_count; i++) {
+    const struct espm_entry *e = &ann->entries[i];
     if (e->kind == ESPM_KIND_COMMAND && strcmp(e->name.value, command) == 0) {
-      *type = e->type;
-      return EXIT_OK;
+      return e->type;
     }
   }
 
   fprintf(stderr, "%s does not announce a command \"%s\"; sending anyway\n",
-          ann.name.value, command);
-  *type = value == NULL ? ESPM_VALUE_NONE : ESPM_VALUE_STRING;
-  return EXIT_OK;
+          ann->name.value, command);
+  return value == NULL ? ESPM_VALUE_NONE : ESPM_VALUE_STRING;
 }
 
 static void id_hex(const uint8_t id[ESPM_ID_SIZE], char out[ID_HEX_SIZE]) {
@@ -418,6 +409,122 @@ static int discover_into(const char *bcast, struct espm_cache *c, bool print) {
   return nfound;
 }
 
+/* Checks that the cached IP still belongs to the same device with the same
+ * name. */
+static bool identify_check(int fd, const struct espm_cache_entry *want,
+                           uint16_t *seq, struct espm_cache *c,
+                           struct sockaddr_in *dst,
+                           struct espm_announce *ann) {
+  if (!fill_addr(want->ip, dst) ||
+      identify(fd, dst, (*seq)++, ann) != EXIT_OK) {
+    return false;
+  }
+  cache_seen(c, ann, want->ip);
+  return memcmp(ann->id, want->id, ESPM_ID_SIZE) == 0 &&
+         strcmp(ann->name.value, want->name.value) == 0;
+}
+
+static void print_name_clash(const struct espm_cache *c, const char *name,
+                             int64_t since) {
+  fprintf(stderr, "name \"%s\" is used by several devices:\n", name);
+  for (int i = 0; i < c->count; i++) {
+    const struct espm_cache_entry *e = &c->entries[i];
+    if (e->last_seen >= since && strcmp(e->name.value, name) == 0) {
+      char hex[ID_HEX_SIZE];
+      id_hex(e->id, hex);
+      fprintf(stderr, "  %s  id %s\n", e->ip, hex);
+    }
+  }
+  fprintf(stderr, "use the IP\n");
+}
+
+static void print_not_found(const struct espm_cache *c, const char *name,
+                            const struct espm_cache_entry *before) {
+  fprintf(stderr, "device \"%s\" not found", name);
+  for (int i = 0; before != NULL && i < c->count; i++) {
+    const struct espm_cache_entry *e = &c->entries[i];
+    if (memcmp(e->id, before->id, ESPM_ID_SIZE) == 0 &&
+        strcmp(e->name.value, name) != 0) {
+      char hex[ID_HEX_SIZE];
+      id_hex(e->id, hex);
+      fprintf(stderr, " (id %s is now \"%s\")", hex, e->name.value);
+    }
+  }
+  fprintf(stderr, "\n");
+}
+
+/* Finds the device typed. An IP is used as it is. For a name we try the IP
+ * from the cache, and if that's not the right device any more, we search the
+ * network once. */
+static int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
+                          uint16_t *seq, struct espm_announce *ann,
+                          bool *have_ann) {
+  *have_ann = false;
+  if (fill_addr(target, dst)) {
+    return EXIT_OK;
+  }
+
+  struct espm_name name;
+  if (espm_name_set(&name, target) != ESPM_ERR_OK) {
+    fprintf(stderr, "not an IPv4 address or a device name: %s\n", target);
+    return EXIT_USAGE;
+  }
+
+  struct espm_cache cache;
+  bool loaded = cache_load(&cache);
+
+  /* first try the IP from the cache */
+  int count = 0;
+  const struct espm_cache_entry *hit =
+      espm_cache_find_name(&cache, target, &count);
+  bool was_cached = hit != NULL;
+  struct espm_cache_entry before;
+  memset(&before, 0, sizeof before);
+  if (was_cached) {
+    before = *hit;
+  }
+  if (count == 1 && identify_check(fd, &before, seq, &cache, dst, ann)) {
+    if (loaded) {
+      cache_save(&cache);
+    }
+    *have_ann = true;
+    return EXIT_OK;
+  }
+
+  /* not there, so search the network */
+  int64_t start = (int64_t)time(NULL);
+  if (discover_into("255.255.255.255", &cache, false) < 0) {
+    return EXIT_USAGE;
+  }
+  espm_cache_drop_stale_names(&cache, start);
+
+  int fresh = 0;
+  struct espm_cache_entry found;
+  memset(&found, 0, sizeof found);
+  for (int i = 0; i < cache.count; i++) {
+    const struct espm_cache_entry *e = &cache.entries[i];
+    if (e->last_seen >= start && strcmp(e->name.value, target) == 0) {
+      found = *e;
+      fresh++;
+    }
+  }
+
+  bool ok = fresh == 1 && identify_check(fd, &found, seq, &cache, dst, ann);
+  if (loaded) {
+    cache_save(&cache);
+  }
+  if (ok) {
+    *have_ann = true;
+    return EXIT_OK;
+  }
+  if (fresh > 1) {
+    print_name_clash(&cache, target, start);
+    return EXIT_USAGE;
+  }
+  print_not_found(&cache, target, was_cached ? &before : NULL);
+  return EXIT_NO_REPLY;
+}
+
 static int cmd_send(int argc, char **argv) {
   int i = 1;
   bool forced = false;
@@ -445,7 +552,7 @@ static int cmd_send(int argc, char **argv) {
     usage();
     return EXIT_USAGE;
   }
-  const char *ip = argv[i];
+  const char *target = argv[i];
   const char *command = argv[i + 1];
   const char *value = argc - i == 3 ? argv[i + 2] : NULL;
 
@@ -455,17 +562,30 @@ static int cmd_send(int argc, char **argv) {
     return EXIT_USAGE;
   }
 
-  struct sockaddr_in dst;
-  int fd = open_target(ip, &dst);
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
   if (fd < 0) {
+    perror("socket");
     return EXIT_USAGE;
   }
 
   uint16_t seq = new_seq();
-  int rc = EXIT_OK;
+  struct sockaddr_in dst;
+  struct espm_announce ann;
+  bool have_ann = false;
+  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  if (rc != EXIT_OK) {
+    close(fd);
+    return rc;
+  }
 
-  if (!forced) {
-    rc = lookup_arg_type(fd, &dst, seq++, command, value, &type);
+  char ip[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
+
+  if (!forced && !have_ann) {
+    rc = identify(fd, &dst, seq++, &ann);
+  }
+  if (rc == EXIT_OK && !forced) {
+    type = command_arg_type(&ann, command, value);
   }
   if (rc == EXIT_OK && !parse_value(type, value, &nv.value)) {
     rc = EXIT_USAGE;
