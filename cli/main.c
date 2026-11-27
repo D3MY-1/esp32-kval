@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 
 #include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -15,8 +16,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "cache.h"
 #include "packet.h"
 #include "payload.h"
+
+#define CACHE_PATH_SIZE 4096
+#define ID_HEX_SIZE (2 * ESPM_ID_SIZE + 1) /* 12 hex digits + '\0' */
 
 #define ROUNDS 3     /* how many times we send DISCOVER */
 #define ROUND_MS 500 /* how long we wait after each one */
@@ -42,6 +47,7 @@ static void usage(void) {
           "usage: espm discover [broadcast-address]\n"
           "       espm send [-t none|int|float|bool|string] <ip> <command> "
           "[value]\n"
+          "       espm ls\n"
           "\n"
           "send: the value is parsed by the type the device announces for the\n"
           "command; -t skips that lookup and sends the value with this type.\n"
@@ -65,11 +71,15 @@ static const char *const type_names[ESPM_VALUE_COUNT] = {
 
 static uint16_t new_seq(void) { return (uint16_t)(time(NULL) ^ getpid()); }
 
-static int open_target(const char *ip, struct sockaddr_in *dst) {
+static bool fill_addr(const char *ip, struct sockaddr_in *dst) {
   memset(dst, 0, sizeof *dst);
   dst->sin_family = AF_INET;
   dst->sin_port = htons(ESPM_PORT);
-  if (inet_pton(AF_INET, ip, &dst->sin_addr) != 1) {
+  return inet_pton(AF_INET, ip, &dst->sin_addr) == 1;
+}
+
+static int open_target(const char *ip, struct sockaddr_in *dst) {
+  if (!fill_addr(ip, dst)) {
     fprintf(stderr, "bad address: %s\n", ip);
     return -1;
   }
@@ -237,6 +247,177 @@ static int lookup_arg_type(int fd, const struct sockaddr_in *dst,
   return EXIT_OK;
 }
 
+static void id_hex(const uint8_t id[ESPM_ID_SIZE], char out[ID_HEX_SIZE]) {
+  snprintf(out, ID_HEX_SIZE, "%02x%02x%02x%02x%02x%02x", id[0], id[1], id[2],
+           id[3], id[4], id[5]);
+}
+
+static bool cache_path(char *path, size_t size) {
+  if (!espm_cache_path(path, size, getenv("XDG_CACHE_HOME"), getenv("HOME"))) {
+    fprintf(stderr, "no device cache: set HOME or XDG_CACHE_HOME\n");
+    return false;
+  }
+  return true;
+}
+
+static bool cache_load(struct espm_cache *c) {
+  c->count = 0;
+  char path[CACHE_PATH_SIZE];
+  if (!cache_path(path, sizeof path)) {
+    return false;
+  }
+
+  int skipped = 0;
+  if (!espm_cache_load(c, path, &skipped)) {
+    fprintf(stderr, "cannot read the device cache %s: %s\n", path,
+            strerror(errno));
+    c->count = 0;
+    return false;
+  }
+  if (skipped > 0) {
+    fprintf(stderr, "skipped %d corrupt line(s) in %s\n", skipped, path);
+  }
+  return true;
+}
+
+static void cache_save(const struct espm_cache *c) {
+  char path[CACHE_PATH_SIZE];
+  if (cache_path(path, sizeof path) && !espm_cache_save(c, path)) {
+    fprintf(stderr, "warning: cannot write the device cache %s\n", path);
+  }
+}
+
+static void cache_seen(struct espm_cache *c, const struct espm_announce *ann,
+                       const char *ip) {
+  struct espm_cache_entry e;
+  memset(&e, 0, sizeof e);
+  e.name = ann->name;
+  memcpy(e.id, ann->id, ESPM_ID_SIZE);
+  snprintf(e.ip, sizeof e.ip, "%s", ip);
+  e.last_seen = (int64_t)time(NULL);
+  espm_cache_upsert(c, &e);
+}
+
+/* Finds devices on the network and adds them to the cache. Returns how many
+ * answered, or -1 on an error. */
+static int discover_into(const char *bcast, struct espm_cache *c, bool print) {
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    perror("socket");
+    return -1;
+  }
+
+  int yes = 1;
+  if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof yes) < 0) {
+    perror("setsockopt SO_BROADCAST");
+    close(fd);
+    return -1;
+  }
+
+  struct sockaddr_in dst;
+  if (!fill_addr(bcast, &dst)) {
+    fprintf(stderr, "bad address: %s\n", bcast);
+    close(fd);
+    return -1;
+  }
+
+  /* same packet and seq every time */
+  struct espm_packet req = {0};
+  req.type = ESPM_DISCOVER;
+  req.seq = new_seq();
+  req.length = 0;
+
+  uint8_t out[ESPM_MAX_PACKET];
+  size_t out_len;
+  if (espm_packet_encode(&req, out, sizeof out, &out_len) != ESPM_ERR_OK) {
+    fprintf(stderr, "discover encode failed\n");
+    close(fd);
+    return -1;
+  }
+
+  uint8_t found[MAX_FOUND][ESPM_ID_SIZE];
+  int nfound = 0;
+
+  for (int round = 0; round < ROUNDS; round++) {
+    if (sendto(fd, out, out_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) {
+      perror("sendto");
+      close(fd);
+      return -1;
+    }
+
+    long deadline = now_ms() + ROUND_MS;
+    for (;;) {
+      long left = deadline - now_ms();
+      if (left <= 0) {
+        break;
+      }
+
+      struct pollfd p = {.fd = fd, .events = POLLIN};
+      int r = poll(&p, 1, (int)left);
+      if (r < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        perror("poll");
+        close(fd);
+        return -1;
+      }
+      if (r == 0) {
+        break;
+      }
+
+      uint8_t buf[ESPM_MAX_PACKET];
+      struct sockaddr_in from;
+      socklen_t fromlen = sizeof from;
+      ssize_t n =
+          recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
+      if (n < 0) {
+        perror("recvfrom");
+        continue;
+      }
+
+      struct espm_packet resp;
+      if (espm_packet_decode(&resp, buf, (size_t)n) != ESPM_ERR_OK) {
+        continue;
+      }
+      if (resp.type != ESPM_ANNOUNCE || resp.seq != req.seq) {
+        continue;
+      }
+
+      struct espm_announce ann;
+      if (espm_announce_decode(&ann, resp.payload, resp.length) !=
+          ESPM_ERR_OK) {
+        continue;
+      }
+
+      int dup = 0;
+      for (int i = 0; i < nfound; i++) {
+        if (memcmp(found[i], ann.id, ESPM_ID_SIZE) == 0) {
+          dup = 1;
+        }
+      }
+      if (dup || nfound == MAX_FOUND) {
+        continue;
+      }
+      memcpy(found[nfound++], ann.id, ESPM_ID_SIZE);
+
+      char ip[INET_ADDRSTRLEN];
+      inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+      cache_seen(c, &ann, ip);
+      if (print) {
+        printf("%-15s %-20s fw %u.%u.%u  id %02x%02x%02x%02x%02x%02x  (%u "
+               "entries)\n",
+               ip, ann.name.value, ann.fw_version.major, ann.fw_version.minor,
+               ann.fw_version.patch, ann.id[0], ann.id[1], ann.id[2],
+               ann.id[3], ann.id[4], ann.id[5], ann.entry_count);
+      }
+    }
+  }
+
+  close(fd);
+  return nfound;
+}
+
 static int cmd_send(int argc, char **argv) {
   int i = 1;
   bool forced = false;
@@ -323,125 +504,79 @@ static int cmd_send(int argc, char **argv) {
 static int cmd_discover(int argc, char **argv) {
   const char *bcast = argc > 1 ? argv[1] : "255.255.255.255";
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
+  struct espm_cache cache;
+  bool loaded = cache_load(&cache);
+
+  int64_t start = (int64_t)time(NULL);
+  int nfound = discover_into(bcast, &cache, true);
+  if (nfound < 0) {
     return 1;
   }
 
-  int yes = 1;
-  if (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof yes) < 0) {
-    perror("setsockopt SO_BROADCAST");
-    close(fd);
-    return 1;
+  espm_cache_drop_stale_names(&cache, start);
+  if (loaded) {
+    cache_save(&cache);
   }
-
-  struct sockaddr_in dst;
-  memset(&dst, 0, sizeof(dst));
-  dst.sin_family = AF_INET;
-  dst.sin_port = htons(ESPM_PORT);
-  if (inet_pton(AF_INET, bcast, &dst.sin_addr) != 1) {
-    fprintf(stderr, "bad address: %s\n", bcast);
-    close(fd);
-    return 1;
-  }
-
-  struct espm_packet req = {0};
-  req.type = ESPM_DISCOVER;
-  req.seq = new_seq();
-  req.length = 0;
-
-  uint8_t out[ESPM_MAX_PACKET];
-  size_t out_len;
-  if (espm_packet_encode(&req, out, sizeof out, &out_len) != ESPM_ERR_OK) {
-    fprintf(stderr, "discover encode failed\n");
-    close(fd);
-    return 1;
-  }
-
-  uint8_t found[MAX_FOUND][ESPM_ID_SIZE];
-  int nfound = 0;
-
-  for (int round = 0; round < ROUNDS; round++) {
-    if (sendto(fd, out, out_len, 0, (struct sockaddr *)&dst, sizeof dst) < 0) {
-      perror("sendto");
-      close(fd);
-      return 1;
-    }
-
-    long deadline = now_ms() + ROUND_MS;
-    for (;;) {
-      long left = deadline - now_ms();
-      if (left <= 0) {
-        break;
-      }
-
-      struct pollfd p = {.fd = fd, .events = POLLIN};
-      int r = poll(&p, 1, (int)left);
-      if (r < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        perror("poll");
-        close(fd);
-        return 1;
-      }
-      if (r == 0) {
-        break;
-      }
-
-      uint8_t buf[ESPM_MAX_PACKET];
-      struct sockaddr_in from;
-      socklen_t fromlen = sizeof from;
-      ssize_t n =
-          recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
-      if (n < 0) {
-        perror("recvfrom");
-        continue;
-      }
-
-      struct espm_packet resp;
-      if (espm_packet_decode(&resp, buf, (size_t)n) != ESPM_ERR_OK) {
-        continue;
-      }
-      if (resp.type != ESPM_ANNOUNCE || resp.seq != req.seq) {
-        continue;
-      }
-
-      struct espm_announce ann;
-      if (espm_announce_decode(&ann, resp.payload, resp.length) !=
-          ESPM_ERR_OK) {
-        continue;
-      }
-
-      int dup = 0;
-      for (int i = 0; i < nfound; i++) {
-        if (memcmp(found[i], ann.id, ESPM_ID_SIZE) == 0) {
-          dup = 1;
-        }
-      }
-      if (dup || nfound == MAX_FOUND) {
-        continue;
-      }
-      memcpy(found[nfound++], ann.id, ESPM_ID_SIZE);
-
-      char ip[INET_ADDRSTRLEN];
-      inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
-      printf("%-15s %-20s fw %u.%u.%u  id %02x%02x%02x%02x%02x%02x  (%u "
-             "entries)\n",
-             ip, ann.name.value, ann.fw_version.major, ann.fw_version.minor,
-             ann.fw_version.patch, ann.id[0], ann.id[1], ann.id[2], ann.id[3],
-             ann.id[4], ann.id[5], ann.entry_count);
-    }
-  }
-
-  close(fd);
 
   if (nfound == 0) {
     printf("no devices found\n");
     return 2;
   }
   return 0;
+}
+
+static void format_age(int64_t secs, char *buf, size_t size) {
+  if (secs < 0) {
+    secs = 0; /* the PC clock was changed */
+  }
+  if (secs >= 86400) {
+    snprintf(buf, size, "%" PRId64 "d ago", secs / 86400);
+  } else if (secs >= 3600) {
+    snprintf(buf, size, "%" PRId64 "h ago", secs / 3600);
+  } else if (secs >= 60) {
+    snprintf(buf, size, "%" PRId64 "m ago", secs / 60);
+  } else {
+    snprintf(buf, size, "%" PRId64 "s ago", secs);
+  }
+}
+
+static int cmd_ls(int argc, char **argv) {
+  (void)argv;
+  if (argc != 1) {
+    usage();
+    return EXIT_USAGE;
+  }
+
+  struct espm_cache cache;
+  if (!cache_load(&cache)) {
+    return EXIT_USAGE;
+  }
+  if (cache.count == 0) {
+    printf("no cached devices (run espm discover)\n");
+    return EXIT_OK;
+  }
+
+  /* newest first */
+  for (int i = 1; i < cache.count; i++) {
+    struct espm_cache_entry e = cache.entries[i];
+    int j = i;
+    while (j > 0 && cache.entries[j - 1].last_seen < e.last_seen) {
+      cache.entries[j] = cache.entries[j - 1];
+      j--;
+    }
+    cache.entries[j] = e;
+  }
+
+  int64_t now = (int64_t)time(NULL);
+  for (int i = 0; i < cache.count; i++) {
+    const struct espm_cache_entry *e = &cache.entries[i];
+    char hex[ID_HEX_SIZE];
+    char age[32];
+    id_hex(e->id, hex);
+    format_age(now - e->last_seen, age, sizeof age);
+    printf("%-20s %-15s id %s  seen %s\n", e->name.value, e->ip, hex, age);
+  }
+  return EXIT_OK;
 }
 
 int main(int argc, char **argv) {
@@ -454,6 +589,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "send") == 0) {
     return cmd_send(argc - 1, argv + 1);
+  }
+  if (strcmp(argv[1], "ls") == 0) {
+    return cmd_ls(argc - 1, argv + 1);
   }
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
     usage();
