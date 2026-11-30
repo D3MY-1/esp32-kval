@@ -330,6 +330,32 @@ enum espm_err espm_named_value_decode(struct espm_named_value *nv,
   return ESPM_ERR_OK;
 }
 
+enum espm_err espm_name_encode(const struct espm_name *name, uint8_t *buf,
+                               size_t buf_size, uint16_t *out_len) {
+
+  *out_len = 0;
+
+  struct writer write = {.buf = buf, .len = buf_size, .pos = 0};
+
+  if (!espm_name_write(&write, name)) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  *out_len = (uint16_t)write.pos;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_name_decode(struct espm_name *name, const uint8_t *buf,
+                               size_t len) {
+  struct reader read = {.buf = buf, .len = len, .pos = 0};
+
+  if (!name_read(&read, name) || read.pos != len) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  return ESPM_ERR_OK;
+}
+
 enum espm_err espm_ack_encode(enum espm_status status, uint8_t *buf,
                               size_t buf_size, uint16_t *out_len) {
 

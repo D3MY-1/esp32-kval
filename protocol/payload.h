@@ -93,6 +93,13 @@ enum espm_err espm_named_value_encode(const struct espm_named_value *nv,
 enum espm_err espm_named_value_decode(struct espm_named_value *nv,
                                       const uint8_t *buf, size_t len);
 
+/* For CONFIG_GET. */
+enum espm_err espm_name_encode(const struct espm_name *name, uint8_t *buf,
+                               size_t buf_size, uint16_t *out_len);
+
+enum espm_err espm_name_decode(struct espm_name *name, const uint8_t *buf,
+                               size_t len);
+
 /* For ACK. */
 enum espm_err espm_ack_encode(enum espm_status status, uint8_t *buf,
                               size_t buf_size, uint16_t *out_len);

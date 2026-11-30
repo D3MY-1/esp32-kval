@@ -1,5 +1,6 @@
 #include "espm_core.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <string.h>
 
@@ -83,13 +84,239 @@ enum espm_err espm_device_add_command(struct espm_device *dev, const char *name,
   return ESPM_ERR_OK;
 }
 
+static enum espm_err config_name_check(const char *name) {
+  struct espm_name n;
+  if (espm_name_set(&n, name) != ESPM_ERR_OK ||
+      n.len > ESPM_MAX_CONFIG_NAME) {
+    return ESPM_ERR_NAME;
+  }
+  return ESPM_ERR_OK;
+}
+
+static enum espm_err add_config(struct espm_device *dev, const char *name,
+                                enum espm_value_type type, void *ptr,
+                                struct espm_item **item) {
+  enum espm_err err = espm_device_add(dev, name, ESPM_KIND_CONFIG, type);
+  if (err != ESPM_ERR_OK) {
+    return err;
+  }
+  *item = &dev->items[dev->item_count - 1];
+  memset(&(*item)->u, 0, sizeof((*item)->u));
+  (*item)->u.config.ptr = ptr;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_device_add_config_int(struct espm_device *dev,
+                                         const char *name, int32_t *v,
+                                         int32_t min, int32_t max) {
+  if (config_name_check(name) != ESPM_ERR_OK) {
+    return ESPM_ERR_NAME;
+  }
+  if (v == NULL || min > max || *v < min || *v > max) {
+    return ESPM_ERR_KIND;
+  }
+
+  struct espm_item *item;
+  enum espm_err err = add_config(dev, name, ESPM_VALUE_INT, v, &item);
+  if (err == ESPM_ERR_OK) {
+    item->u.config.limit.i.min = min;
+    item->u.config.limit.i.max = max;
+  }
+  return err;
+}
+
+enum espm_err espm_device_add_config_float(struct espm_device *dev,
+                                           const char *name, float *v,
+                                           float min, float max) {
+  if (config_name_check(name) != ESPM_ERR_OK) {
+    return ESPM_ERR_NAME;
+  }
+  if (v == NULL || !isfinite(min) || !isfinite(max) || min > max ||
+      !isfinite(*v) || *v < min || *v > max) {
+    return ESPM_ERR_KIND;
+  }
+
+  struct espm_item *item;
+  enum espm_err err = add_config(dev, name, ESPM_VALUE_FLOAT, v, &item);
+  if (err == ESPM_ERR_OK) {
+    item->u.config.limit.f.min = min;
+    item->u.config.limit.f.max = max;
+  }
+  return err;
+}
+
+enum espm_err espm_device_add_config_bool(struct espm_device *dev,
+                                          const char *name, bool *v) {
+  if (config_name_check(name) != ESPM_ERR_OK) {
+    return ESPM_ERR_NAME;
+  }
+  if (v == NULL) {
+    return ESPM_ERR_KIND;
+  }
+
+  struct espm_item *item;
+  return add_config(dev, name, ESPM_VALUE_BOOL, v, &item);
+}
+
+static int string_in_buf(const char *buf, size_t max_len) {
+  const char *nul = memchr(buf, '\0', max_len + 1);
+  if (nul == NULL) {
+    return -1;
+  }
+  uint8_t len = (uint8_t)(nul - buf);
+  return espm_string_valid(buf, len) ? len : -1;
+}
+
+enum espm_err espm_device_add_config_string(struct espm_device *dev,
+                                            const char *name, char *buf,
+                                            size_t buf_size) {
+  if (config_name_check(name) != ESPM_ERR_OK) {
+    return ESPM_ERR_NAME;
+  }
+  if (buf == NULL || buf_size == 0) {
+    return ESPM_ERR_KIND;
+  }
+  size_t max_len = buf_size - 1;
+  if (max_len > ESPM_MAX_STRING) {
+    max_len = ESPM_MAX_STRING;
+  }
+  if (string_in_buf(buf, max_len) < 0) {
+    return ESPM_ERR_KIND;
+  }
+
+  struct espm_item *item;
+  enum espm_err err = add_config(dev, name, ESPM_VALUE_STRING, buf, &item);
+  if (err == ESPM_ERR_OK) {
+    item->u.config.limit.max_len = max_len;
+  }
+  return err;
+}
+
+void espm_device_set_config_save(struct espm_device *dev,
+                                 espm_config_save_fn fn, void *ctx) {
+  dev->config_save = fn;
+  dev->config_save_ctx = ctx;
+}
+
+static enum espm_status config_read(const struct espm_item *item,
+                                    struct espm_value *out) {
+  const void *ptr = item->u.config.ptr;
+  if (ptr == NULL) {
+    return ESPM_STATUS_HANDLER_FAILED;
+  }
+
+  memset(out, 0, sizeof(*out));
+  out->type = item->entry.type;
+  switch (out->type) {
+  case ESPM_VALUE_INT:
+    out->u.i = *(const int32_t *)ptr;
+    break;
+  case ESPM_VALUE_FLOAT:
+    out->u.f = *(const float *)ptr;
+    break;
+  case ESPM_VALUE_BOOL:
+    out->u.b = *(const bool *)ptr;
+    break;
+  case ESPM_VALUE_STRING: {
+    int len = string_in_buf(ptr, item->u.config.limit.max_len);
+    if (len < 0) {
+      return ESPM_STATUS_HANDLER_FAILED;
+    }
+    out->u.s.len = (uint8_t)len;
+    memcpy(out->u.s.value, ptr, (size_t)len);
+    out->u.s.value[len] = '\0';
+    break;
+  }
+  default:
+    return ESPM_STATUS_HANDLER_FAILED;
+  }
+  return espm_value_valid(out) ? ESPM_STATUS_OK : ESPM_STATUS_HANDLER_FAILED;
+}
+
+static enum espm_status config_check(const struct espm_device *dev,
+                                     const struct espm_name *key,
+                                     const struct espm_value *v,
+                                     const struct espm_item **out) {
+  const struct espm_item *item = find_entry(dev, key, ESPM_KIND_CONFIG);
+  if (item == NULL) {
+    return ESPM_STATUS_UNKNOWN_KEY;
+  }
+  if (item->entry.type != v->type) {
+    return ESPM_STATUS_BAD_TYPE;
+  }
+  if (item->u.config.ptr == NULL) {
+    return ESPM_STATUS_HANDLER_FAILED;
+  }
+  if (!espm_value_valid(v)) {
+    return ESPM_STATUS_BAD_VALUE;
+  }
+
+  switch (v->type) {
+  case ESPM_VALUE_INT:
+    if (v->u.i < item->u.config.limit.i.min ||
+        v->u.i > item->u.config.limit.i.max) {
+      return ESPM_STATUS_BAD_VALUE;
+    }
+    break;
+  case ESPM_VALUE_FLOAT:
+    if (v->u.f < item->u.config.limit.f.min ||
+        v->u.f > item->u.config.limit.f.max) {
+      return ESPM_STATUS_BAD_VALUE;
+    }
+    break;
+  case ESPM_VALUE_STRING:
+    if (v->u.s.len > item->u.config.limit.max_len) {
+      return ESPM_STATUS_BAD_VALUE;
+    }
+    break;
+  default:
+    break;
+  }
+
+  *out = item;
+  return ESPM_STATUS_OK;
+}
+
+static void config_store(const struct espm_item *item,
+                         const struct espm_value *v) {
+  void *ptr = item->u.config.ptr;
+  switch (v->type) {
+  case ESPM_VALUE_INT:
+    *(int32_t *)ptr = v->u.i;
+    break;
+  case ESPM_VALUE_FLOAT:
+    *(float *)ptr = v->u.f;
+    break;
+  case ESPM_VALUE_BOOL:
+    *(bool *)ptr = v->u.b;
+    break;
+  case ESPM_VALUE_STRING:
+    memcpy(ptr, v->u.s.value, v->u.s.len);
+    ((char *)ptr)[v->u.s.len] = '\0';
+    break;
+  default:
+    break;
+  }
+}
+
+enum espm_status espm_device_config_write(struct espm_device *dev,
+                                          const struct espm_name *key,
+                                          const struct espm_value *value) {
+  const struct espm_item *item;
+  enum espm_status status = config_check(dev, key, value, &item);
+  if (status == ESPM_STATUS_OK) {
+    config_store(item, value);
+  }
+  return status;
+}
+
 static bool build_ack(struct espm_packet *pkt, enum espm_status status) {
   pkt->type = ESPM_ACK;
   return espm_ack_encode(status, pkt->payload, ESPM_MAX_PAYLOAD,
                          &pkt->length) == ESPM_ERR_OK;
 }
 
-static enum espm_status run_command(const struct espm_device *dev,
+static enum espm_status run_command(struct espm_device *dev,
                                     const struct espm_named_value *nv) {
   const struct espm_item *item =
       find_entry(dev, &nv->name, ESPM_KIND_COMMAND);
@@ -113,8 +340,28 @@ static enum espm_status run_command(const struct espm_device *dev,
   return status;
 }
 
-static bool handle_command(struct espm_device *dev, uint32_t sender,
-                           struct espm_packet *pkt) {
+/* Saves first, so if that fails, the variable keeps its old value. */
+static enum espm_status run_config_set(struct espm_device *dev,
+                                       const struct espm_named_value *nv) {
+  const struct espm_item *item;
+  enum espm_status status = config_check(dev, &nv->name, &nv->value, &item);
+  if (status != ESPM_STATUS_OK) {
+    return status;
+  }
+  if (dev->config_save != NULL &&
+      !dev->config_save(&item->entry, &nv->value, dev->config_save_ctx)) {
+    return ESPM_STATUS_HANDLER_FAILED;
+  }
+  config_store(item, &nv->value);
+  return ESPM_STATUS_OK;
+}
+
+/* Handles COMMAND and CONFIG_SET. A repeated request gets the same ACK and
+ * isn't run again. */
+static bool handle_acked(struct espm_device *dev, uint32_t sender,
+                         struct espm_packet *pkt,
+                         enum espm_status (*run)(struct espm_device *,
+                                                 const struct espm_named_value *)) {
   struct espm_named_value nv;
   if (espm_named_value_decode(&nv, pkt->payload, pkt->length) !=
       ESPM_ERR_OK) {
@@ -127,13 +374,36 @@ static bool handle_command(struct espm_device *dev, uint32_t sender,
     return build_ack(pkt, last->status);
   }
 
-  enum espm_status status = run_command(dev, &nv);
+  enum espm_status status = run(dev, &nv);
   *last = (struct espm_last_ack){.valid = true,
                                  .sender = sender,
                                  .type = pkt->type,
                                  .seq = pkt->seq,
                                  .status = status};
   return build_ack(pkt, status);
+}
+
+static bool handle_config_get(const struct espm_device *dev,
+                              struct espm_packet *pkt) {
+  struct espm_name key;
+  if (espm_name_decode(&key, pkt->payload, pkt->length) != ESPM_ERR_OK) {
+    return false;
+  }
+
+  const struct espm_item *item = find_entry(dev, &key, ESPM_KIND_CONFIG);
+  if (item == NULL) {
+    return build_ack(pkt, ESPM_STATUS_UNKNOWN_KEY);
+  }
+
+  struct espm_named_value nv = {.name = item->entry.name};
+  enum espm_status status = config_read(item, &nv.value);
+  if (status != ESPM_STATUS_OK) {
+    return build_ack(pkt, status);
+  }
+
+  pkt->type = ESPM_CONFIG_VALUE;
+  return espm_named_value_encode(&nv, pkt->payload, ESPM_MAX_PAYLOAD,
+                                 &pkt->length) == ESPM_ERR_OK;
 }
 
 static bool build_announce(const struct espm_device *dev,
@@ -177,7 +447,15 @@ size_t espm_handle(struct espm_device *dev, uint32_t sender, const uint8_t *in,
     break;
 
   case ESPM_COMMAND:
-    reply = handle_command(dev, sender, &pkt);
+    reply = handle_acked(dev, sender, &pkt, run_command);
+    break;
+
+  case ESPM_CONFIG_GET:
+    reply = handle_config_get(dev, &pkt);
+    break;
+
+  case ESPM_CONFIG_SET:
+    reply = handle_acked(dev, sender, &pkt, run_config_set);
     break;
 
   default:
