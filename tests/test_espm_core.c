@@ -634,6 +634,679 @@ static void test_command_repeat_other_sender(void) {
 #define GAIN_MIN (-1.5f)
 #define GAIN_MAX 2.5f
 
+/* label holds 15 characters, note 64, tiny only "". */
+static int32_t cfg_speed;
+static float cfg_gain;
+static bool cfg_led;
+static char cfg_label[16];
+static char cfg_note[100];
+static char cfg_tiny[1];
+
+/* What the save hook got, and what it returns next. */
+static struct {
+  int calls;
+  bool ret;
+  void *ctx;
+  struct espm_entry key;
+  struct espm_value value;
+  int32_t speed_at_call; /* cfg_speed while the hook ran */
+} saves;
+
+static bool fake_save(const struct espm_entry *key,
+                      const struct espm_value *value, void *ctx) {
+  saves.calls++;
+  saves.ctx = ctx;
+  saves.key = *key;
+  saves.value = *value;
+  saves.speed_at_call = cfg_speed;
+  return saves.ret;
+}
+
+static void reset_saves(void) {
+  memset(&saves, 0, sizeof saves);
+  saves.ret = true;
+}
+
+static void reset_cfg_vars(void) {
+  cfg_speed = 10;
+  cfg_gain = 0.5f;
+  cfg_led = false;
+  memset(cfg_label, 0, sizeof cfg_label);
+  strcpy(cfg_label, "hi");
+  memset(cfg_note, 0, sizeof cfg_note);
+  strcpy(cfg_note, "note");
+  cfg_tiny[0] = '\0';
+}
+
+/* One config key per type, one without a variable, two commands and a telemetry
+ * value. "led" is both a command and a config key. */
+static void setup_configs(void) {
+  reset_calls();
+  reset_saves();
+  reset_cfg_vars();
+  CHECK_ERR(espm_device_init(&dev, "robot-1", ID, FW), ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_int(&dev, "speed", &cfg_speed, SPEED_MIN,
+                                       SPEED_MAX),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_float(&dev, "gain", &cfg_gain, GAIN_MIN,
+                                         GAIN_MAX),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_bool(&dev, "led", &cfg_led), ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_string(&dev, "label", cfg_label,
+                                          sizeof cfg_label),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_string(&dev, "note", cfg_note,
+                                          sizeof cfg_note),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_config_string(&dev, "tiny", cfg_tiny,
+                                          sizeof cfg_tiny),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add(&dev, "raw", ESPM_KIND_CONFIG, ESPM_VALUE_INT),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_command(&dev, "stop", ESPM_VALUE_NONE, rec_handler,
+                                    &c_stop),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_command(&dev, "led", ESPM_VALUE_BOOL, rec_handler,
+                                    &c_led),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add(&dev, "temp", ESPM_KIND_TELEMETRY,
+                            ESPM_VALUE_FLOAT),
+            ESPM_ERR_OK);
+  espm_device_set_config_save(&dev, fake_save, &saves);
+}
+
+static uint32_t f_bits(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof u);
+  return u;
+}
+
+static float bits_f(uint32_t u) {
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
+/* The next float further from zero. */
+static float f_away(float f) { return bits_f(f_bits(f) + 1); }
+
+static bool same_value(const struct espm_value *a,
+                       const struct espm_value *b) {
+  if (a->type != b->type) {
+    return false;
+  }
+  switch (a->type) {
+  case ESPM_VALUE_INT:
+    return a->u.i == b->u.i;
+  case ESPM_VALUE_FLOAT:
+    return f_bits(a->u.f) == f_bits(b->u.f);
+  case ESPM_VALUE_BOOL:
+    return a->u.b == b->u.b;
+  case ESPM_VALUE_STRING:
+    return a->u.s.len == b->u.s.len &&
+           memcmp(a->u.s.value, b->u.s.value, a->u.s.len) == 0;
+  default:
+    return true;
+  }
+}
+
+static const char *repeat_char(char c, size_t n) {
+  static char s[ESPM_MAX_STRING + 2];
+  memset(s, c, n);
+  s[n] = '\0';
+  return s;
+}
+
+static size_t send_req(enum espm_type type, uint32_t sender, uint16_t seq,
+                       const uint8_t *payload, uint16_t len) {
+  size_t n = make_request(type, seq, payload, len);
+  CHECK(n > 0);
+  memset(out, 0xA5, sizeof out);
+  return espm_handle(&dev, sender, in, n, out, sizeof out);
+}
+
+static size_t send_get(uint32_t sender, uint16_t seq, const char *key) {
+  struct espm_name name;
+  CHECK_ERR(espm_name_set(&name, key), ESPM_ERR_OK);
+  uint8_t payload[ESPM_MAX_PAYLOAD];
+  uint16_t len = 0;
+  CHECK_ERR(espm_name_encode(&name, payload, sizeof payload, &len),
+            ESPM_ERR_OK);
+  return send_req(ESPM_CONFIG_GET, sender, seq, payload, len);
+}
+
+static bool reply_is_config_value(size_t len, uint16_t seq,
+                                  struct espm_named_value *nv) {
+  return len > 0 && espm_packet_decode(&pkt, out, len) == ESPM_ERR_OK &&
+         pkt.type == ESPM_CONFIG_VALUE && pkt.seq == seq &&
+         espm_named_value_decode(nv, pkt.payload, pkt.length) == ESPM_ERR_OK;
+}
+
+/* True if the reply has the value want. */
+static bool get_is(uint16_t seq, const char *key, struct espm_value want) {
+  struct espm_named_value nv;
+  size_t len = send_get(SENDER_A, seq, key);
+  return reply_is_config_value(len, seq, &nv) &&
+         nv.name.len == strlen(key) && strcmp(nv.name.value, key) == 0 &&
+         same_value(&nv.value, &want);
+}
+
+/* Returns the ACK status, or -1. */
+static int get_ack(uint16_t seq, const char *key) {
+  return ack_status(send_get(SENDER_A, seq, key), seq);
+}
+
+static size_t send_set(uint32_t sender, uint16_t seq, const char *key,
+                       struct espm_value value) {
+  struct espm_named_value nv;
+  memset(&nv, 0, sizeof nv);
+  CHECK_ERR(espm_name_set(&nv.name, key), ESPM_ERR_OK);
+  nv.value = value;
+  uint8_t payload[ESPM_MAX_PAYLOAD];
+  uint16_t len = 0;
+  CHECK_ERR(espm_named_value_encode(&nv, payload, sizeof payload, &len),
+            ESPM_ERR_OK);
+  return send_req(ESPM_CONFIG_SET, sender, seq, payload, len);
+}
+
+/* Returns the ACK status, or -1. */
+static int config_set(uint32_t sender, uint16_t seq, const char *key,
+                      struct espm_value value) {
+  return ack_status(send_set(sender, seq, key, value), seq);
+}
+
+static int config_write(const char *key, struct espm_value value) {
+  struct espm_name name;
+  CHECK_ERR(espm_name_set(&name, key), ESPM_ERR_OK);
+  return (int)espm_device_config_write(&dev, &name, &value);
+}
+
+/* ---- espm_device_add_config_* ---- */
+
+static void test_add_config_errors(void) {
+  setup_configs();
+  int count = dev.item_count;
+  int32_t i = 5;
+  float f = 0.5f;
+  bool b = false;
+  char s[8] = "";
+  char bad_char[4] = "a\n";
+  char no_nul[4] = {'a', 'b', 'c', 'd'};
+
+  /* no variable */
+  CHECK_ERR(espm_device_add_config_int(&dev, "new", NULL, 0, 1), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_float(&dev, "new", NULL, 0, 1),
+            ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_bool(&dev, "new", NULL), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_string(&dev, "new", NULL, 8), ESPM_ERR_KIND);
+
+  /* min above max, value outside the limits, limit not finite */
+  CHECK_ERR(espm_device_add_config_int(&dev, "new", &i, 10, 0), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_int(&dev, "new", &i, 0, 4), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_int(&dev, "new", &i, 6, 9), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_float(&dev, "new", &f, 1, -1),
+            ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_float(&dev, "new", &f, 1, 2), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_float(&dev, "new", &f, 0, INFINITY),
+            ESPM_ERR_KIND);
+
+  /* string buffer: size 0, bad character, no NUL */
+  CHECK_ERR(espm_device_add_config_string(&dev, "new", s, 0), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_string(&dev, "new", bad_char,
+                                          sizeof bad_char),
+            ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_config_string(&dev, "new", no_nul, sizeof no_nul),
+            ESPM_ERR_KIND);
+
+  /* 16 characters is one too many for a config name */
+  CHECK_ERR(espm_device_add_config_int(&dev, "i23456789abcdefg", &i, 0, 9),
+            ESPM_ERR_NAME);
+
+  /* the name is taken, whatever the type */
+  CHECK_ERR(espm_device_add_config_int(&dev, "speed", &i, 0, 9),
+            ESPM_ERR_ENTRY);
+  CHECK_ERR(espm_device_add_config_bool(&dev, "speed", &b), ESPM_ERR_ENTRY);
+  CHECK(dev.item_count == count);
+
+  /* but a command may have the same name */
+  CHECK_ERR(espm_device_add_config_int(&dev, "stop", &i, 0, 9), ESPM_ERR_OK);
+  /* and 15 characters still fit */
+  CHECK_ERR(espm_device_add_config_int(&dev, "i23456789abcdef", &i, 0, 9),
+            ESPM_ERR_OK);
+}
+
+/* ---- espm_handle: CONFIG_GET ---- */
+
+static void test_config_get_values(void) {
+  setup_configs();
+  uint16_t seq = 1;
+
+  CHECK(get_is(seq++, "speed", v_int(10)));
+  CHECK(get_is(seq++, "gain", v_float(0.5f)));
+  CHECK(get_is(seq++, "led", v_bool(false)));
+  CHECK(get_is(seq++, "label", v_str("hi")));
+  CHECK(get_is(seq++, "note", v_str("note")));
+  CHECK(get_is(seq++, "tiny", v_str("")));
+
+  /* GET reads the variable each time */
+  cfg_speed = -77;
+  cfg_gain = -1.25f;
+  cfg_led = true;
+  strcpy(cfg_label, "hello world 15c");
+  strcpy(cfg_note, repeat_char('z', ESPM_MAX_STRING));
+  CHECK(get_is(seq++, "speed", v_int(-77)));
+  CHECK(get_is(seq++, "gain", v_float(-1.25f)));
+  CHECK(get_is(seq++, "led", v_bool(true)));
+  CHECK(get_is(seq++, "label", v_str("hello world 15c")));
+  CHECK(get_is(seq++, "note", v_str(repeat_char('z', ESPM_MAX_STRING))));
+
+  /* GET never calls the hook nor a command handler */
+  CHECK(saves.calls == 0);
+  CHECK(last.calls == 0);
+}
+
+static void test_config_get_unknown(void) {
+  setup_configs();
+  uint16_t seq = 1;
+
+  CHECK_ERR(get_ack(seq++, "nope"), ESPM_STATUS_UNKNOWN_KEY);
+  /* names that exist only as a command or telemetry reading */
+  CHECK_ERR(get_ack(seq++, "stop"), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(get_ack(seq++, "temp"), ESPM_STATUS_UNKNOWN_KEY);
+  /* case and prefix matter */
+  CHECK_ERR(get_ack(seq++, "SPEED"), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(get_ack(seq++, "spee"), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(get_ack(seq++, "speedy"), ESPM_STATUS_UNKNOWN_KEY);
+  /* a valid 32-character name is still just unknown */
+  CHECK_ERR(get_ack(seq++, "abcdefghijklmnopqrstuvwxyz012345"),
+            ESPM_STATUS_UNKNOWN_KEY);
+
+  /* "led" is both a command and a config: GET answers the config */
+  struct espm_named_value nv;
+  CHECK(reply_is_config_value(send_get(SENDER_A, seq, "led"), seq, &nv));
+  CHECK(nv.value.type == ESPM_VALUE_BOOL);
+  seq++;
+
+  /* no config keys at all */
+  espm_device_init(&dev, "bare", ID, FW);
+  CHECK_ERR(get_ack(seq++, "speed"), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK(saves.calls == 0 && last.calls == 0);
+}
+
+/* ---- espm_handle: CONFIG_SET ---- */
+
+static void test_config_set_ok(void) {
+  setup_configs();
+  uint16_t seq = 1;
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(-42)), ESPM_STATUS_OK);
+  CHECK(cfg_speed == -42);
+  CHECK(saves.calls == 1);
+  CHECK(saves.ctx == &saves);
+  CHECK(strcmp(saves.key.name.value, "speed") == 0);
+  CHECK(saves.key.name.len == 5);
+  CHECK(saves.key.kind == ESPM_KIND_CONFIG);
+  CHECK(saves.key.type == ESPM_VALUE_INT);
+  struct espm_value want = v_int(-42);
+  CHECK(same_value(&saves.value, &want));
+  /* the hook runs before the variable is written */
+  CHECK(saves.speed_at_call == 10);
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(-0.75f)),
+            ESPM_STATUS_OK);
+  CHECK(f_bits(cfg_gain) == f_bits(-0.75f));
+  CHECK(saves.calls == 2);
+  CHECK(strcmp(saves.key.name.value, "gain") == 0);
+  CHECK(saves.key.type == ESPM_VALUE_FLOAT);
+  want = v_float(-0.75f);
+  CHECK(same_value(&saves.value, &want));
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "led", v_bool(true)), ESPM_STATUS_OK);
+  CHECK(cfg_led == true);
+  CHECK(saves.calls == 3);
+  CHECK(strcmp(saves.key.name.value, "led") == 0);
+  CHECK(saves.key.kind == ESPM_KIND_CONFIG);
+  CHECK(saves.key.type == ESPM_VALUE_BOOL);
+  want = v_bool(true);
+  CHECK(same_value(&saves.value, &want));
+  CHECK(c_led.calls == 0); /* the command "led" is not involved */
+  CHECK_ERR(config_set(SENDER_A, seq++, "led", v_bool(false)), ESPM_STATUS_OK);
+  CHECK(cfg_led == false);
+  CHECK(saves.calls == 4);
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str("a b~c")),
+            ESPM_STATUS_OK);
+  CHECK(strcmp(cfg_label, "a b~c") == 0);
+  CHECK(saves.calls == 5);
+  CHECK(strcmp(saves.key.name.value, "label") == 0);
+  CHECK(saves.key.type == ESPM_VALUE_STRING);
+  want = v_str("a b~c");
+  CHECK(same_value(&saves.value, &want));
+
+  /* GET returns what SET wrote */
+  CHECK(get_is(seq++, "speed", v_int(-42)));
+  CHECK(get_is(seq++, "gain", v_float(-0.75f)));
+  CHECK(get_is(seq++, "led", v_bool(false)));
+  CHECK(get_is(seq++, "label", v_str("a b~c")));
+
+  /* other variables untouched; no command handler ran */
+  CHECK(strcmp(cfg_note, "note") == 0);
+  CHECK(last.calls == 0);
+  CHECK(saves.calls == 5);
+}
+
+static void test_config_set_int_limits(void) {
+  setup_configs();
+  uint16_t seq = 1;
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(SPEED_MIN)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_speed == SPEED_MIN);
+  CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(SPEED_MAX)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_speed == SPEED_MAX);
+  CHECK(saves.calls == 2);
+
+  const int32_t bad[] = {SPEED_MIN - 1, SPEED_MAX + 1, INT32_MIN, INT32_MAX};
+  for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+    CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(bad[k])),
+              ESPM_STATUS_BAD_VALUE);
+    CHECK(cfg_speed == SPEED_MAX);
+  }
+  CHECK(saves.calls == 2);
+
+  /* a key over the whole int range takes both extremes */
+  int32_t wide = 0;
+  CHECK_ERR(espm_device_add_config_int(&dev, "wide", &wide, INT32_MIN,
+                                       INT32_MAX),
+            ESPM_ERR_OK);
+  CHECK_ERR(config_set(SENDER_A, seq++, "wide", v_int(INT32_MIN)),
+            ESPM_STATUS_OK);
+  CHECK(wide == INT32_MIN);
+  CHECK_ERR(config_set(SENDER_A, seq++, "wide", v_int(INT32_MAX)),
+            ESPM_STATUS_OK);
+  CHECK(wide == INT32_MAX);
+
+  /* min == max takes only that value */
+  int32_t fixed = 7;
+  CHECK_ERR(espm_device_add_config_int(&dev, "fixed", &fixed, 7, 7),
+            ESPM_ERR_OK);
+  CHECK_ERR(config_set(SENDER_A, seq++, "fixed", v_int(7)), ESPM_STATUS_OK);
+  CHECK_ERR(config_set(SENDER_A, seq++, "fixed", v_int(6)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_set(SENDER_A, seq++, "fixed", v_int(8)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(fixed == 7);
+}
+
+static void test_config_set_float_limits(void) {
+  setup_configs();
+  uint16_t seq = 1;
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(GAIN_MIN)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_gain == GAIN_MIN);
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(GAIN_MAX)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_gain == GAIN_MAX);
+  CHECK(saves.calls == 2);
+
+  /* the nearest floats outside, and far outside */
+  const float bad[] = {f_away(GAIN_MIN), f_away(GAIN_MAX), -FLT_MAX, FLT_MAX,
+                       -1.6f, 2.6f};
+  for (size_t k = 0; k < sizeof bad / sizeof bad[0]; k++) {
+    CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(bad[k])),
+              ESPM_STATUS_BAD_VALUE);
+    CHECK(cfg_gain == GAIN_MAX);
+  }
+  CHECK(saves.calls == 2);
+
+  /* -0.0 and 0.0 are both inside */
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(-0.0f)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_gain == 0.0f);
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(0.0f)),
+            ESPM_STATUS_OK);
+  CHECK(cfg_gain == 0.0f);
+}
+
+static void test_config_set_bad_type(void) {
+  setup_configs();
+  uint16_t seq = 1;
+  const struct {
+    const char *name;
+    enum espm_value_type type;
+  } keys[] = {{"speed", ESPM_VALUE_INT},
+              {"gain", ESPM_VALUE_FLOAT},
+              {"led", ESPM_VALUE_BOOL},
+              {"label", ESPM_VALUE_STRING}};
+
+  for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+    for (int got = 0; got < ESPM_VALUE_COUNT; got++) {
+      if ((enum espm_value_type)got == keys[k].type) {
+        continue;
+      }
+      CHECK_ERR(config_set(SENDER_A, seq++, keys[k].name,
+                           v_of((enum espm_value_type)got)),
+                ESPM_STATUS_BAD_TYPE);
+    }
+  }
+  /* "led" is also a bool command; an int is still wrong for the config */
+  CHECK_ERR(config_set(SENDER_A, seq++, "led", v_int(1)), ESPM_STATUS_BAD_TYPE);
+
+  CHECK(saves.calls == 0);
+  CHECK(last.calls == 0);
+  CHECK(cfg_speed == 10 && cfg_gain == 0.5f && cfg_led == false);
+  CHECK(strcmp(cfg_label, "hi") == 0);
+}
+
+static void test_config_set_string(void) {
+  setup_configs();
+  uint16_t seq = 1;
+  CHECK(sizeof cfg_label - 1 == 15);
+
+  /* label: 15 characters fit, 16 do not */
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str(repeat_char('L', 15))),
+            ESPM_STATUS_OK);
+  CHECK(strlen(cfg_label) == 15);
+  CHECK(strcmp(cfg_label, repeat_char('L', 15)) == 0);
+  CHECK(saves.calls == 1);
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str(repeat_char('M', 16))),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_set(SENDER_A, seq++, "label",
+                       v_str(repeat_char('M', ESPM_MAX_STRING))),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(strcmp(cfg_label, repeat_char('L', 15)) == 0);
+  CHECK(saves.calls == 1);
+
+  /* a shorter value leaves nothing of the longer one */
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str("xy")), ESPM_STATUS_OK);
+  CHECK(strcmp(cfg_label, "xy") == 0);
+  CHECK(get_is(seq++, "label", v_str("xy")));
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str("")), ESPM_STATUS_OK);
+  CHECK(cfg_label[0] == '\0');
+  CHECK(get_is(seq++, "label", v_str("")));
+  CHECK(saves.calls == 3);
+
+  /* note: a big buffer still stops at ESPM_MAX_STRING, which fits */
+  CHECK_ERR(config_set(SENDER_A, seq++, "note",
+                       v_str(repeat_char('N', ESPM_MAX_STRING))),
+            ESPM_STATUS_OK);
+  CHECK(strlen(cfg_note) == ESPM_MAX_STRING);
+  CHECK(strcmp(cfg_note, repeat_char('N', ESPM_MAX_STRING)) == 0);
+  CHECK_ERR(config_set(SENDER_A, seq++, "note", v_str("n")), ESPM_STATUS_OK);
+  CHECK(strcmp(cfg_note, "n") == 0);
+
+  /* tiny: a 1-byte buffer takes only "" */
+  CHECK_ERR(config_set(SENDER_A, seq++, "tiny", v_str("a")),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(cfg_tiny[0] == '\0');
+  CHECK_ERR(config_set(SENDER_A, seq++, "tiny", v_str("")), ESPM_STATUS_OK);
+  CHECK(cfg_tiny[0] == '\0');
+
+  /* a buffer of exactly ESPM_MAX_STRING + 1 takes the longest string */
+  static char exact[ESPM_MAX_STRING + 1];
+  exact[0] = '\0';
+  CHECK_ERR(espm_device_add_config_string(&dev, "exact", exact, sizeof exact),
+            ESPM_ERR_OK);
+  CHECK_ERR(config_set(SENDER_A, seq++, "exact",
+                       v_str(repeat_char('N', ESPM_MAX_STRING))),
+            ESPM_STATUS_OK);
+  CHECK(strcmp(exact, repeat_char('N', ESPM_MAX_STRING)) == 0);
+}
+
+static void test_config_set_hook_fails(void) {
+  setup_configs();
+  saves.ret = false;
+  uint16_t seq = 1;
+
+  CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(50)),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(cfg_speed == 10);
+  CHECK_ERR(config_set(SENDER_A, seq++, "gain", v_float(1.0f)),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(cfg_gain == 0.5f);
+  CHECK_ERR(config_set(SENDER_A, seq++, "led", v_bool(true)),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(cfg_led == false);
+  CHECK_ERR(config_set(SENDER_A, seq++, "label", v_str("new")),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(strcmp(cfg_label, "hi") == 0);
+  CHECK(saves.calls == 4); /* it was asked each time */
+
+  /* GET still returns the old values */
+  CHECK(get_is(seq++, "speed", v_int(10)));
+  CHECK(get_is(seq++, "label", v_str("hi")));
+
+  /* once it works again, so does SET */
+  saves.ret = true;
+  CHECK_ERR(config_set(SENDER_A, seq++, "speed", v_int(50)), ESPM_STATUS_OK);
+  CHECK(cfg_speed == 50);
+}
+
+/* ---- espm_handle: CONFIG_SET repeat protection ---- */
+
+static void test_config_set_repeat(void) {
+  setup_configs();
+
+  /* a resend gets the stored ACK and changes nothing */
+  CHECK_ERR(config_set(SENDER_A, 50, "speed", v_int(20)), ESPM_STATUS_OK);
+  CHECK(saves.calls == 1);
+  CHECK(dev.last_ack.valid);
+  CHECK(dev.last_ack.sender == SENDER_A);
+  CHECK(dev.last_ack.seq == 50);
+  CHECK(dev.last_ack.type == ESPM_CONFIG_SET);
+  CHECK(dev.last_ack.status == ESPM_STATUS_OK);
+  cfg_speed = 99;
+  CHECK_ERR(config_set(SENDER_A, 50, "speed", v_int(20)), ESPM_STATUS_OK);
+  CHECK_ERR(config_set(SENDER_A, 50, "speed", v_int(20)), ESPM_STATUS_OK);
+  CHECK(saves.calls == 1);
+  CHECK(cfg_speed == 99);
+
+  /* a new seq runs again */
+  CHECK_ERR(config_set(SENDER_A, 51, "speed", v_int(20)), ESPM_STATUS_OK);
+  CHECK(saves.calls == 2);
+  CHECK(cfg_speed == 20);
+
+  /* the same seq from another sender runs again */
+  CHECK_ERR(config_set(SENDER_B, 51, "speed", v_int(21)), ESPM_STATUS_OK);
+  CHECK(saves.calls == 3);
+  CHECK(cfg_speed == 21);
+  CHECK(dev.last_ack.sender == SENDER_B);
+
+  /* BAD_VALUE is repeated, even if it would pass now */
+  CHECK_ERR(config_set(SENDER_A, 52, "speed", v_int(SPEED_MAX + 1)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_set(SENDER_A, 52, "speed", v_int(SPEED_MAX + 1)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_set(SENDER_A, 52, "speed", v_int(5)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(cfg_speed == 21);
+  CHECK(saves.calls == 3);
+
+  /* HANDLER_FAILED is repeated without calling the hook */
+  saves.ret = false;
+  CHECK_ERR(config_set(SENDER_A, 53, "speed", v_int(30)),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(saves.calls == 4);
+  saves.ret = true;
+  CHECK_ERR(config_set(SENDER_A, 53, "speed", v_int(30)),
+            ESPM_STATUS_HANDLER_FAILED);
+  CHECK(saves.calls == 4);
+  CHECK(cfg_speed == 21);
+
+  /* UNKNOWN_KEY and BAD_TYPE are stored too */
+  CHECK_ERR(config_set(SENDER_A, 54, "nope", v_int(1)),
+            ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(config_set(SENDER_A, 54, "speed", v_int(1)),
+            ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(config_set(SENDER_A, 55, "speed", v_bool(true)),
+            ESPM_STATUS_BAD_TYPE);
+  CHECK_ERR(config_set(SENDER_A, 55, "speed", v_int(1)), ESPM_STATUS_BAD_TYPE);
+  CHECK(cfg_speed == 21);
+  CHECK(saves.calls == 4);
+}
+
+/* ---- espm_device_config_write ---- */
+
+static void test_config_write(void) {
+  setup_configs();
+
+  CHECK_ERR(config_write("speed", v_int(-9)), ESPM_STATUS_OK);
+  CHECK(cfg_speed == -9);
+  CHECK_ERR(config_write("gain", v_float(2.0f)), ESPM_STATUS_OK);
+  CHECK(cfg_gain == 2.0f);
+  CHECK_ERR(config_write("led", v_bool(true)), ESPM_STATUS_OK);
+  CHECK(cfg_led == true);
+  CHECK_ERR(config_write("label", v_str("from nvs")), ESPM_STATUS_OK);
+  CHECK(strcmp(cfg_label, "from nvs") == 0);
+  CHECK_ERR(config_write("label", v_str("x")), ESPM_STATUS_OK);
+  CHECK(strcmp(cfg_label, "x") == 0);
+
+  /* limits */
+  CHECK_ERR(config_write("speed", v_int(SPEED_MIN)), ESPM_STATUS_OK);
+  CHECK_ERR(config_write("speed", v_int(SPEED_MAX)), ESPM_STATUS_OK);
+  CHECK_ERR(config_write("speed", v_int(SPEED_MIN - 1)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_write("speed", v_int(SPEED_MAX + 1)),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(cfg_speed == SPEED_MAX);
+  CHECK_ERR(config_write("gain", v_float(GAIN_MIN)), ESPM_STATUS_OK);
+  CHECK_ERR(config_write("gain", v_float(f_away(GAIN_MIN))),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK_ERR(config_write("gain", v_float(f_away(GAIN_MAX))),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(cfg_gain == GAIN_MIN);
+  CHECK_ERR(config_write("label", v_str(repeat_char('q', 15))),
+            ESPM_STATUS_OK);
+  CHECK_ERR(config_write("label", v_str(repeat_char('q', 16))),
+            ESPM_STATUS_BAD_VALUE);
+  CHECK(strcmp(cfg_label, repeat_char('q', 15)) == 0);
+  CHECK_ERR(config_write("tiny", v_str("a")), ESPM_STATUS_BAD_VALUE);
+
+  /* type, unknown key, no variable */
+  CHECK_ERR(config_write("speed", v_float(1.0f)), ESPM_STATUS_BAD_TYPE);
+  CHECK_ERR(config_write("led", v_int(1)), ESPM_STATUS_BAD_TYPE);
+  CHECK_ERR(config_write("label", v_none()), ESPM_STATUS_BAD_TYPE);
+  CHECK_ERR(config_write("nope", v_int(1)), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(config_write("stop", v_none()), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(config_write("temp", v_float(1.0f)), ESPM_STATUS_UNKNOWN_KEY);
+  CHECK_ERR(config_write("raw", v_int(1)), ESPM_STATUS_HANDLER_FAILED);
+  CHECK(cfg_speed == SPEED_MAX);
+
+  /* the hook is never called, even when it would refuse */
+  CHECK(saves.calls == 0);
+  saves.ret = false;
+  CHECK_ERR(config_write("speed", v_int(1)), ESPM_STATUS_OK);
+  CHECK(cfg_speed == 1);
+  CHECK(saves.calls == 0);
+  CHECK(last.calls == 0);
+
+  /* and GET sees what it wrote */
+  CHECK(get_is(1, "speed", v_int(1)));
+  CHECK(get_is(2, "label", v_str(repeat_char('q', 15))));
+}
+
 int main(void) {
   test_init();
   test_discover();
@@ -647,6 +1320,17 @@ int main(void) {
   test_command_bad_type();
   test_command_repeat();
   test_command_repeat_other_sender();
+  test_add_config_errors();
+  test_config_get_values();
+  test_config_get_unknown();
+  test_config_set_ok();
+  test_config_set_int_limits();
+  test_config_set_float_limits();
+  test_config_set_bad_type();
+  test_config_set_string();
+  test_config_set_hook_fails();
+  test_config_set_repeat();
+  test_config_write();
 
   printf("test_espm_core: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
