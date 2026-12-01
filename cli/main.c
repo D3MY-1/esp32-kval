@@ -47,12 +47,17 @@ static void usage(void) {
           "usage: espm discover [broadcast-address]\n"
           "       espm send [-t none|int|float|bool|string] <target> <command> "
           "[value]\n"
+          "       espm config get <target> <key>\n"
+          "       espm config set [-t none|int|float|bool|string] <target> "
+          "<key> <value>\n"
           "       espm ls\n"
           "\n"
           "<target> is an IPv4 address or a device name from the cache\n"
           "(espm discover fills it, espm ls shows it).\n"
-          "send: the value is parsed by the type the device announces for the\n"
-          "command; -t skips that lookup and sends the value with this type.\n"
+          "send, config set: the value is parsed by the type the device\n"
+          "announces for the command or key; -t skips that lookup and sends\n"
+          "the value with this type.\n"
+          "config get prints the value only.\n"
           "exit codes: 0 OK, 1 usage, 2 no reply or device not found,\n"
           "3 ACK with an error status\n");
 }
@@ -150,13 +155,13 @@ static bool parse_value(enum espm_value_type type, const char *text,
 
   if (type == ESPM_VALUE_NONE) {
     if (text != NULL) {
-      fprintf(stderr, "this command takes no value\n");
+      fprintf(stderr, "no value expected here\n");
       return false;
     }
     return true;
   }
   if (text == NULL) {
-    fprintf(stderr, "this command needs a value of type %s\n", type_names[type]);
+    fprintf(stderr, "a value of type %s is needed\n", type_names[type]);
     return false;
   }
 
@@ -223,19 +228,77 @@ static int identify(int fd, const struct sockaddr_in *dst, uint16_t seq,
   return EXIT_OK;
 }
 
-static enum espm_value_type command_arg_type(const struct espm_announce *ann,
-                                             const char *command,
-                                             const char *value) {
+/* Finds the type of a command or config name. If the device doesn't have it, we
+ * send anyway and the device returns the error. */
+static enum espm_value_type entry_type(const struct espm_announce *ann,
+                                       enum espm_kind_type kind,
+                                       const char *name, const char *value) {
   for (int i = 0; i < ann->entry_count; i++) {
     const struct espm_entry *e = &ann->entries[i];
-    if (e->kind == ESPM_KIND_COMMAND && strcmp(e->name.value, command) == 0) {
+    if (e->kind == kind && strcmp(e->name.value, name) == 0) {
       return e->type;
     }
   }
 
-  fprintf(stderr, "%s does not announce a command \"%s\"; sending anyway\n",
-          ann->name.value, command);
+  fprintf(stderr, "%s does not announce a %s \"%s\"; sending anyway\n",
+          ann->name.value, kind == ESPM_KIND_CONFIG ? "config key" : "command",
+          name);
   return value == NULL ? ESPM_VALUE_NONE : ESPM_VALUE_STRING;
+}
+
+static void format_value(const struct espm_value *v, char *out, size_t size) {
+  switch (v->type) {
+  case ESPM_VALUE_INT:
+    snprintf(out, size, "%" PRId32, v->u.i);
+    break;
+  case ESPM_VALUE_FLOAT:
+    snprintf(out, size, "%.9g", (double)v->u.f);
+    break;
+  case ESPM_VALUE_BOOL:
+    snprintf(out, size, "%s", v->u.b ? "true" : "false");
+    break;
+  case ESPM_VALUE_STRING:
+    snprintf(out, size, "%s", v->u.s.value);
+    break;
+  default:
+    snprintf(out, size, "(none)");
+    break;
+  }
+}
+
+static bool parse_type_flag(int argc, char **argv, int *i,
+                            enum espm_value_type *type, bool *forced) {
+  *forced = false;
+  if (*i >= argc || strcmp(argv[*i], "-t") != 0) {
+    return true;
+  }
+  if (*i + 1 >= argc) {
+    usage();
+    return false;
+  }
+  int t = 0;
+  while (t < ESPM_VALUE_COUNT && strcmp(type_names[t], argv[*i + 1]) != 0) {
+    t++;
+  }
+  if (t == ESPM_VALUE_COUNT) {
+    fprintf(stderr, "unknown type: %s\n", argv[*i + 1]);
+    return false;
+  }
+  *type = (enum espm_value_type)t;
+  *forced = true;
+  *i += 2;
+  return true;
+}
+
+static int print_ack(const struct espm_packet *resp, const char *ip) {
+  enum espm_status status;
+  if (resp->type != ESPM_ACK ||
+      espm_ack_decode(&status, resp->payload, resp->length) != ESPM_ERR_OK) {
+    fprintf(stderr, "bad ACK from %s\n", ip);
+    return EXIT_NO_REPLY;
+  }
+  printf("%s\n", status_names[status]);
+  return status == ESPM_STATUS_OK ? EXIT_OK : EXIT_ACK_ERROR;
 }
 
 static void id_hex(const uint8_t id[ESPM_ID_SIZE], char out[ID_HEX_SIZE]) {
@@ -525,40 +588,15 @@ static int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
   return EXIT_NO_REPLY;
 }
 
-static int cmd_send(int argc, char **argv) {
-  int i = 1;
-  bool forced = false;
-  enum espm_value_type type = ESPM_VALUE_NONE;
-
-  if (i < argc && strcmp(argv[i], "-t") == 0) {
-    if (i + 1 >= argc) {
-      usage();
-      return EXIT_USAGE;
-    }
-    int t = 0;
-    while (t < ESPM_VALUE_COUNT && strcmp(type_names[t], argv[i + 1]) != 0) {
-      t++;
-    }
-    if (t == ESPM_VALUE_COUNT) {
-      fprintf(stderr, "unknown type: %s\n", argv[i + 1]);
-      return EXIT_USAGE;
-    }
-    type = (enum espm_value_type)t;
-    forced = true;
-    i += 2;
-  }
-
-  if (argc - i < 2 || argc - i > 3) {
-    usage();
-    return EXIT_USAGE;
-  }
-  const char *target = argv[i];
-  const char *command = argv[i + 1];
-  const char *value = argc - i == 3 ? argv[i + 2] : NULL;
-
+/* Used by send and config set. forced means the type came from -t. */
+static int send_acked(const char *target, enum espm_type type,
+                      enum espm_kind_type kind, const char *name,
+                      const char *value, bool forced,
+                      enum espm_value_type forced_type) {
   struct espm_named_value nv;
-  if (espm_name_set(&nv.name, command) != ESPM_ERR_OK) {
-    fprintf(stderr, "bad command name: %s\n", command);
+  if (espm_name_set(&nv.name, name) != ESPM_ERR_OK) {
+    fprintf(stderr, "bad %s name: %s\n",
+            kind == ESPM_KIND_CONFIG ? "key" : "command", name);
     return EXIT_USAGE;
   }
 
@@ -581,21 +619,23 @@ static int cmd_send(int argc, char **argv) {
   char ip[INET_ADDRSTRLEN];
   inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
 
+  /* a name lookup already got this, an IP didn't */
+  enum espm_value_type vtype = forced_type;
   if (!forced && !have_ann) {
     rc = identify(fd, &dst, seq++, &ann);
   }
   if (rc == EXIT_OK && !forced) {
-    type = command_arg_type(&ann, command, value);
+    vtype = entry_type(&ann, kind, name, value);
   }
-  if (rc == EXIT_OK && !parse_value(type, value, &nv.value)) {
+  if (rc == EXIT_OK && !parse_value(vtype, value, &nv.value)) {
     rc = EXIT_USAGE;
   }
 
-  struct espm_packet req = {.type = ESPM_COMMAND, .seq = seq};
+  struct espm_packet req = {.type = type, .seq = seq};
   if (rc == EXIT_OK &&
       espm_named_value_encode(&nv, req.payload, sizeof req.payload,
                               &req.length) != ESPM_ERR_OK) {
-    fprintf(stderr, "command encode failed\n");
+    fprintf(stderr, "request encode failed\n");
     rc = EXIT_USAGE;
   }
 
@@ -611,14 +651,117 @@ static int cmd_send(int argc, char **argv) {
   if (rc != EXIT_OK) {
     return rc;
   }
+  return print_ack(&resp, ip);
+}
 
-  enum espm_status status;
-  if (espm_ack_decode(&status, resp.payload, resp.length) != ESPM_ERR_OK) {
-    fprintf(stderr, "bad ACK from %s\n", ip);
+static int cmd_send(int argc, char **argv) {
+  int i = 1;
+  bool forced;
+  enum espm_value_type type = ESPM_VALUE_NONE;
+  if (!parse_type_flag(argc, argv, &i, &type, &forced)) {
+    return EXIT_USAGE;
+  }
+
+  if (argc - i < 2 || argc - i > 3) {
+    usage();
+    return EXIT_USAGE;
+  }
+  const char *value = argc - i == 3 ? argv[i + 2] : NULL;
+  return send_acked(argv[i], ESPM_COMMAND, ESPM_KIND_COMMAND, argv[i + 1],
+                    value, forced, type);
+}
+
+static int config_get(const char *target, const char *key) {
+  struct espm_name name;
+  if (espm_name_set(&name, key) != ESPM_ERR_OK) {
+    fprintf(stderr, "bad key name: %s\n", key);
+    return EXIT_USAGE;
+  }
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    perror("socket");
+    return EXIT_USAGE;
+  }
+
+  uint16_t seq = new_seq();
+  struct sockaddr_in dst;
+  struct espm_announce ann;
+  bool have_ann;
+  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  if (rc != EXIT_OK) {
+    close(fd);
+    return rc;
+  }
+
+  char ip[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
+
+  struct espm_packet req = {.type = ESPM_CONFIG_GET, .seq = seq};
+  if (espm_name_encode(&name, req.payload, sizeof req.payload,
+                                        &req.length) != ESPM_ERR_OK) {
+    fprintf(stderr, "request encode failed\n");
+    rc = EXIT_USAGE;
+  }
+
+  struct espm_packet resp;
+  if (rc == EXIT_OK) {
+    rc = request(fd, &dst, &req, ESPM_CONFIG_VALUE, &resp);
+    if (rc == EXIT_NO_REPLY) {
+      fprintf(stderr, "no reply from %s\n", ip);
+    }
+  }
+  close(fd);
+  if (rc != EXIT_OK) {
+    return rc;
+  }
+
+  if (resp.type == ESPM_ACK) {
+    rc = print_ack(&resp, ip);
+    /* we got an ACK, so there's no value */
+    return rc == EXIT_OK ? EXIT_NO_REPLY : rc;
+  }
+
+  struct espm_named_value nv;
+  if (espm_named_value_decode(&nv, resp.payload, resp.length) != ESPM_ERR_OK ||
+      nv.name.len != name.len ||
+      memcmp(nv.name.value, name.value, name.len) != 0) {
+    fprintf(stderr, "bad CONFIG_VALUE reply from %s\n", ip);
     return EXIT_NO_REPLY;
   }
-  printf("%s\n", status_names[status]);
-  return status == ESPM_STATUS_OK ? EXIT_OK : EXIT_ACK_ERROR;
+
+  char text[ESPM_MAX_STRING + 32];
+  format_value(&nv.value, text, sizeof text);
+  printf("%s\n", text);
+  return EXIT_OK;
+}
+
+static int cmd_config(int argc, char **argv) {
+  if (argc >= 2 && strcmp(argv[1], "get") == 0) {
+    if (argc != 4) {
+      usage();
+      return EXIT_USAGE;
+    }
+    return config_get(argv[2], argv[3]);
+  }
+
+  if (argc >= 2 && strcmp(argv[1], "set") == 0) {
+    int i = 2;
+    bool forced;
+    enum espm_value_type type = ESPM_VALUE_NONE;
+    if (!parse_type_flag(argc, argv, &i, &type, &forced)) {
+      return EXIT_USAGE;
+    }
+    if (argc - i != 3) {
+      usage();
+      return EXIT_USAGE;
+    }
+    return send_acked(argv[i], ESPM_CONFIG_SET, ESPM_KIND_CONFIG, argv[i + 1],
+                      argv[i + 2], forced, type);
+  }
+
+  usage();
+  return EXIT_USAGE;
 }
 
 static int cmd_discover(int argc, char **argv) {
@@ -712,6 +855,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "ls") == 0) {
     return cmd_ls(argc - 1, argv + 1);
+  }
+  if (strcmp(argv[1], "config") == 0) {
+    return cmd_config(argc - 1, argv + 1);
   }
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
     usage();
