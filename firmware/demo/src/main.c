@@ -22,7 +22,6 @@
 /* The blue LED on ESP32 DevKit boards. */
 #define LED_GPIO GPIO_NUM_2
 #define BLINK_MAX 50
-#define BLINK_HALF_MS 200
 
 static const char *TAG = "demo";
 
@@ -31,6 +30,11 @@ static TaskHandle_t s_led_task;
 
 /* Telemetry values. The library reads them when someone asks. */
 static int32_t s_uptime_s;
+
+/* Setting: how long the LED stays on and off in a blink, in ms. */
+static int32_t s_blink_ms = 200;
+/* Setting: any text, to tell boards apart. */
+static char s_label[33] = "demo board";
 
 /* What we send to the LED task: a blink count, or LED_SET plus 1 (on) or 0
  * (off). */
@@ -67,7 +71,7 @@ static void led_task(void *arg) {
 
   for (;;) {
     uint32_t msg;
-    TickType_t wait = left > 0 ? pdMS_TO_TICKS(BLINK_HALF_MS) : portMAX_DELAY;
+    TickType_t wait = left > 0 ? pdMS_TO_TICKS(s_blink_ms) : portMAX_DELAY;
     if (xTaskNotifyWait(0, 0, &msg, wait) == pdTRUE) {
       if (msg & LED_SET) {
         left = 0;
@@ -157,6 +161,12 @@ void app_main(void) {
   }
   if (err == ESPM_ERR_OK) {
     err = espm_on_command("blink", ESPM_VALUE_INT, blink, NULL);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_config_int("blink_ms", &s_blink_ms, 50, 2000);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_config_string("label", s_label, sizeof s_label);
   }
   if (err == ESPM_ERR_OK) {
     err = espm_telemetry_int("uptime_s", &s_uptime_s);
