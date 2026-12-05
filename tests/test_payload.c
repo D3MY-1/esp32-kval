@@ -386,6 +386,85 @@ static void test_ack_encode_bytes(void) {
   }
 }
 
+/* ---- TELEMETRY ---- */
+
+static struct espm_telemetry tin;
+static struct espm_telemetry tout;
+
+static void tel_add(struct espm_telemetry *t, const char *name,
+                    struct espm_value v) {
+  struct espm_named_value *nv = &t->values[t->count++];
+  memset(nv, 0, sizeof *nv);
+  espm_name_set(&nv->name, name);
+  nv->value = v;
+}
+
+static struct espm_value tv_int(int32_t i) {
+  struct espm_value v = {.type = ESPM_VALUE_INT};
+  v.u.i = i;
+  return v;
+}
+
+static struct espm_value tv_float(float f) {
+  struct espm_value v = {.type = ESPM_VALUE_FLOAT};
+  v.u.f = f;
+  return v;
+}
+
+static struct espm_value tv_bool(bool b) {
+  struct espm_value v = {.type = ESPM_VALUE_BOOL};
+  v.u.b = b;
+  return v;
+}
+
+static struct espm_value tv_str(const char *s) {
+  struct espm_value v = {.type = ESPM_VALUE_STRING};
+  espm_string_set(&v.u.s, s);
+  return v;
+}
+
+/* uptime, then rpm = -2, temp = 1.5, door = true, msg = "hi" */
+static const uint8_t TELEMETRY_SAMPLE[] = {
+    0x01, 0x02, 0x03, 0x04,                         /* uptime, big-endian */
+    0x04,                                           /* 4 values */
+    0x03, 'r',  'p',  'm',  0x01, 0xff, 0xff, 0xff, 0xfe, /* int -2 */
+    0x04, 't',  'e',  'm',  'p',  0x02, 0x3f, 0xc0, 0x00, 0x00, /* float 1.5 */
+    0x04, 'd',  'o',  'o',  'r',  0x04, 0x01,       /* bool true */
+    0x03, 'm',  's',  'g',  0x03, 0x02, 'h',  'i',  /* string "hi" */
+};
+
+static void setup_telemetry_sample(void) {
+  memset(&tin, 0, sizeof tin);
+  tin.uptime_ms = 0x01020304u;
+  tel_add(&tin, "rpm", tv_int(-2));
+  tel_add(&tin, "temp", tv_float(1.5f));
+  tel_add(&tin, "door", tv_bool(true));
+  tel_add(&tin, "msg", tv_str("hi"));
+}
+
+static void test_telemetry_encode_exact_bytes(void) {
+  setup_telemetry_sample();
+  uint16_t len = 0;
+  CHECK_ERR(espm_telemetry_encode(&tin, out, sizeof out, &len), ESPM_ERR_OK);
+  CHECK(len == sizeof TELEMETRY_SAMPLE);
+  CHECK(memcmp(out, TELEMETRY_SAMPLE, sizeof TELEMETRY_SAMPLE) == 0);
+
+  /* exactly the right buffer size is enough */
+  CHECK_ERR(espm_telemetry_encode(&tin, out, sizeof TELEMETRY_SAMPLE, &len),
+            ESPM_ERR_OK);
+  CHECK(len == sizeof TELEMETRY_SAMPLE);
+}
+
+static void test_telemetry_decode_truncated(void) {
+  for (size_t len = 0; len < sizeof TELEMETRY_SAMPLE; len++) {
+    tout.count = 77;
+    CHECK_ERR(espm_telemetry_decode(&tout, TELEMETRY_SAMPLE, len),
+              ESPM_ERR_PAYLOAD);
+    CHECK(tout.count == 0);
+  }
+  CHECK_ERR(espm_telemetry_decode(&tout, NULL, 0), ESPM_ERR_PAYLOAD);
+}
+
 int main(void) {
 
   test_encode_exact_bytes();
@@ -403,6 +482,9 @@ int main(void) {
   test_decode_bad_values();
 
   test_ack_encode_bytes();
+
+  test_telemetry_encode_exact_bytes();
+  test_telemetry_decode_truncated();
 
   printf("test_payload: %d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;

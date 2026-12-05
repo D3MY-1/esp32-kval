@@ -100,6 +100,24 @@ enum espm_err espm_name_encode(const struct espm_name *name, uint8_t *buf,
 enum espm_err espm_name_decode(struct espm_name *name, const uint8_t *buf,
                                size_t len);
 
+/* All telemetry values from one device. About 3.5 KB, so only the CLI and tests
+ * use it. */
+struct espm_telemetry {
+  uint32_t uptime_ms;
+  uint8_t count;
+  struct espm_named_value values[ESPM_MAX_ENTRIES];
+};
+
+bool espm_telemetry_head_write(struct writer *w, uint32_t uptime_ms,
+                               uint8_t count);
+
+enum espm_err espm_telemetry_encode(const struct espm_telemetry *t,
+                                    uint8_t *buf, size_t buf_size,
+                                    uint16_t *out_len);
+
+enum espm_err espm_telemetry_decode(struct espm_telemetry *t,
+                                    const uint8_t *buf, size_t len);
+
 /* For ACK. */
 enum espm_err espm_ack_encode(enum espm_status status, uint8_t *buf,
                               size_t buf_size, uint16_t *out_len);

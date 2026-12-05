@@ -1,3 +1,4 @@
+
 #include "payload.h"
 #include "packet.h"
 #include "wire.h"
@@ -381,5 +382,64 @@ enum espm_err espm_ack_decode(enum espm_status *status, const uint8_t *buf,
   }
 
   *status = s;
+  return ESPM_ERR_OK;
+}
+
+bool espm_telemetry_head_write(struct writer *w, uint32_t uptime_ms,
+                               uint8_t count) {
+  return count <= ESPM_MAX_ENTRIES && wr_u32(w, uptime_ms) && wr_u8(w, count);
+}
+
+enum espm_err espm_telemetry_encode(const struct espm_telemetry *t,
+                                    uint8_t *buf, size_t buf_size,
+                                    uint16_t *out_len) {
+
+  *out_len = 0;
+
+  struct writer write = {.buf = buf, .len = buf_size, .pos = 0};
+
+  if (!espm_telemetry_head_write(&write, t->uptime_ms, t->count)) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  for (uint8_t i = 0; i < t->count; i++) {
+    const struct espm_named_value *nv = &t->values[i];
+    /* a reading always has a value */
+    if (nv->value.type == ESPM_VALUE_NONE ||
+        !espm_name_write(&write, &nv->name) ||
+        !espm_value_write(&write, &nv->value)) {
+      return ESPM_ERR_PAYLOAD;
+    }
+  }
+
+  *out_len = (uint16_t)write.pos;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_telemetry_decode(struct espm_telemetry *t,
+                                    const uint8_t *buf, size_t len) {
+  struct reader read = {.buf = buf, .len = len, .pos = 0};
+
+  t->count = 0;
+
+  uint8_t count;
+  if (!rd_u32(&read, &t->uptime_ms) || !rd_u8(&read, &count) ||
+      count > ESPM_MAX_ENTRIES) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  for (uint8_t i = 0; i < count; i++) {
+    struct espm_named_value *nv = &t->values[i];
+    if (!name_read(&read, &nv->name) || !espm_value_read(&read, &nv->value) ||
+        nv->value.type == ESPM_VALUE_NONE) {
+      return ESPM_ERR_PAYLOAD;
+    }
+  }
+
+  if (read.pos != len) {
+    return ESPM_ERR_PAYLOAD;
+  }
+
+  t->count = count;
   return ESPM_ERR_OK;
 }
