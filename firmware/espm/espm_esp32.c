@@ -1,6 +1,8 @@
+
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "espm.h"
 #include "espm_core.h"
 #include "espm_types.h"
@@ -26,6 +28,11 @@ static enum espm_device_state state = ESPM_STATE_NONE;
 static nvs_handle_t s_nvs;
 
 static const char *TAG = "espm";
+
+static uint32_t uptime_ms(void *ctx) {
+  (void)ctx;
+  return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 /* Saves a config value. NVS can't store floats, so we save their bits. */
 static bool nvs_save(const struct espm_entry *key,
@@ -149,6 +156,7 @@ enum espm_err espm_init(const char *name, struct espm_fw_version fw) {
     return ESPM_ERR_UNEXP;
   }
   espm_device_set_config_save(&s_dev, nvs_save, NULL);
+  espm_device_set_uptime(&s_dev, uptime_ms, NULL);
 
   state = ESPM_STATE_INIT;
   return ESPM_ERR_OK;
@@ -213,19 +221,21 @@ enum espm_err espm_telemetry_int(const char *name, const int32_t *v) {
   if (state != ESPM_STATE_INIT) {
     return ESPM_ERR_STATE;
   }
-  return espm_device_add(&s_dev, name, ESPM_KIND_TELEMETRY, ESPM_VALUE_INT);
+  return espm_device_add_telemetry_int(&s_dev, name, v);
 }
+
 enum espm_err espm_telemetry_float(const char *name, const float *v) {
   if (state != ESPM_STATE_INIT) {
     return ESPM_ERR_STATE;
   }
-  return espm_device_add(&s_dev, name, ESPM_KIND_TELEMETRY, ESPM_VALUE_FLOAT);
+  return espm_device_add_telemetry_float(&s_dev, name, v);
 }
+
 enum espm_err espm_telemetry_bool(const char *name, const bool *v) {
   if (state != ESPM_STATE_INIT) {
     return ESPM_ERR_STATE;
   }
-  return espm_device_add(&s_dev, name, ESPM_KIND_TELEMETRY, ESPM_VALUE_BOOL);
+  return espm_device_add_telemetry_bool(&s_dev, name, v);
 }
 
 #define ESPM_TASK_STACK 6144 /* with 4096 only 1 KB was left */
