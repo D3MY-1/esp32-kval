@@ -1307,6 +1307,199 @@ static void test_config_write(void) {
   CHECK(get_is(2, "label", v_str(repeat_char('q', 15))));
 }
 
+/* ---- telemetry ---- */
+
+static int32_t tel_rpm;
+static float tel_temp;
+static bool tel_door;
+static struct espm_telemetry tel;
+
+static uint32_t uptime_value;
+static int uptime_calls;
+static void *uptime_ctx_seen;
+
+static uint32_t fake_uptime(void *ctx) {
+  uptime_calls++;
+  uptime_ctx_seen = ctx;
+  return uptime_value;
+}
+
+static size_t send_telemetry_get(uint16_t seq, const uint8_t *payload,
+                                 uint16_t len) {
+  size_t n = make_request(ESPM_TELEMETRY_GET, seq, payload, len);
+  CHECK(n > 0);
+  memset(out, 0xA5, sizeof out);
+  return espm_handle(&dev, SENDER, in, n, out, sizeof out);
+}
+
+static bool reply_is_telemetry(size_t len, uint16_t seq) {
+  return len > 0 && espm_packet_decode(&pkt, out, len) == ESPM_ERR_OK &&
+         pkt.type == ESPM_TELEMETRY && pkt.seq == seq &&
+         len == (size_t)ESPM_HEADER_SIZE + pkt.length + ESPM_CHECKSUM_SIZE &&
+         espm_telemetry_decode(&tel, pkt.payload, pkt.length) == ESPM_ERR_OK;
+}
+
+/* Three telemetry values mixed with a command and a config key. */
+static void setup_telemetry(void) {
+  reset_calls();
+  tel_rpm = 1200;
+  tel_temp = 21.5f;
+  tel_door = false;
+  uptime_value = 5000;
+  uptime_calls = 0;
+  uptime_ctx_seen = NULL;
+  CHECK_ERR(espm_device_init(&dev, "robot-1", ID, FW), ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_command(&dev, "stop", ESPM_VALUE_NONE, rec_handler,
+                                    &c_stop),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, "rpm", &tel_rpm), ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add(&dev, "speed", ESPM_KIND_CONFIG, ESPM_VALUE_INT),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_telemetry_float(&dev, "temp", &tel_temp),
+            ESPM_ERR_OK);
+  CHECK_ERR(espm_device_add_telemetry_bool(&dev, "door", &tel_door),
+            ESPM_ERR_OK);
+  espm_device_set_uptime(&dev, fake_uptime, &tel);
+}
+
+static bool tel_name_is(int i, const char *name) {
+  return i < tel.count && strcmp(tel.values[i].name.value, name) == 0;
+}
+
+static void test_add_telemetry_errors(void) {
+  setup_telemetry();
+  struct espm_device before = dev;
+
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, "x", NULL), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_telemetry_float(&dev, "x", NULL), ESPM_ERR_KIND);
+  CHECK_ERR(espm_device_add_telemetry_bool(&dev, "x", NULL), ESPM_ERR_KIND);
+
+  char too_long[ESPM_MAX_NAME + 2];
+  memset(too_long, 'r', ESPM_MAX_NAME + 1);
+  too_long[ESPM_MAX_NAME + 1] = '\0';
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, too_long, &tel_rpm),
+            ESPM_ERR_NAME);
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, "", &tel_rpm), ESPM_ERR_NAME);
+  CHECK_ERR(espm_device_add_telemetry_float(&dev, "a b", &tel_temp),
+            ESPM_ERR_NAME);
+  CHECK_ERR(espm_device_add_telemetry_bool(&dev, "t\x01", &tel_door),
+            ESPM_ERR_NAME);
+
+  /* a reading with that name exists already, whatever its type */
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, "rpm", &tel_rpm),
+            ESPM_ERR_ENTRY);
+  CHECK_ERR(espm_device_add_telemetry_bool(&dev, "temp", &tel_door),
+            ESPM_ERR_ENTRY);
+
+  CHECK(memcmp(&before, &dev, sizeof dev) == 0);
+
+  /* table full */
+  espm_device_init(&dev, "robot-1", ID, FW);
+  for (int i = 0; i < ESPM_MAX_ENTRIES; i++) {
+    char name[8];
+    snprintf(name, sizeof name, "t%d", i);
+    CHECK_ERR(espm_device_add_telemetry_int(&dev, name, &tel_rpm),
+              ESPM_ERR_OK);
+  }
+  before = dev;
+  CHECK_ERR(espm_device_add_telemetry_int(&dev, "more", &tel_rpm),
+            ESPM_ERR_ENTRY);
+  CHECK_ERR(espm_device_add_telemetry_float(&dev, "more", &tel_temp),
+            ESPM_ERR_ENTRY);
+  CHECK_ERR(espm_device_add_telemetry_bool(&dev, "more", &tel_door),
+            ESPM_ERR_ENTRY);
+  CHECK(memcmp(&before, &dev, sizeof dev) == 0);
+}
+
+static void test_telemetry_get_values(void) {
+  setup_telemetry();
+  CHECK(reply_is_telemetry(send_telemetry_get(0x1234, NULL, 0), 0x1234));
+  CHECK(tel.uptime_ms == 5000);
+  CHECK(uptime_calls == 1);
+  CHECK(uptime_ctx_seen == &tel);
+  /* registration order, telemetry only */
+  CHECK(tel.count == 3);
+  CHECK(tel_name_is(0, "rpm"));
+  CHECK(tel_name_is(1, "temp"));
+  CHECK(tel_name_is(2, "door"));
+  CHECK(tel.values[0].value.type == ESPM_VALUE_INT);
+  CHECK(tel.values[0].value.u.i == 1200);
+  CHECK(tel.values[1].value.type == ESPM_VALUE_FLOAT);
+  CHECK(tel.values[1].value.u.f == 21.5f);
+  CHECK(tel.values[2].value.type == ESPM_VALUE_BOOL);
+  CHECK(tel.values[2].value.u.b == false);
+}
+
+static void test_telemetry_get_reads_fresh(void) {
+  setup_telemetry();
+  CHECK(reply_is_telemetry(send_telemetry_get(1, NULL, 0), 1));
+  CHECK(tel.values[0].value.u.i == 1200);
+
+  /* every request reads the variables again */
+  tel_rpm = -7;
+  tel_temp = -FLT_MAX;
+  tel_door = true;
+  uptime_value = 0xFFFFFFFFu;
+  CHECK(reply_is_telemetry(send_telemetry_get(2, NULL, 0), 2));
+  CHECK(tel.uptime_ms == 0xFFFFFFFFu);
+  CHECK(tel.values[0].value.u.i == -7);
+  CHECK(tel.values[1].value.u.f == -FLT_MAX);
+  CHECK(tel.values[2].value.u.b == true);
+
+  tel_rpm = INT32_MIN;
+  uptime_value = 0; /* e.g. after a reboot */
+  CHECK(reply_is_telemetry(send_telemetry_get(3, NULL, 0), 3));
+  CHECK(tel.uptime_ms == 0);
+  CHECK(tel.values[0].value.u.i == INT32_MIN);
+  CHECK(uptime_calls == 3);
+}
+
+static void test_telemetry_get_nonfinite(void) {
+  const float bad[] = {NAN, INFINITY, -INFINITY};
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    setup_telemetry();
+    tel_temp = bad[i];
+    CHECK(ack_status(send_telemetry_get(5, NULL, 0), 5) ==
+          ESPM_STATUS_HANDLER_FAILED);
+    /* fixed by the program: answered again */
+    tel_temp = 1.0f;
+    CHECK(reply_is_telemetry(send_telemetry_get(6, NULL, 0), 6));
+    CHECK(tel.values[1].value.u.f == 1.0f);
+  }
+}
+
+static void test_telemetry_get_biggest(void) {
+  /* 32 values with the longest names fit in one packet */
+  const enum espm_value_type types[] = {ESPM_VALUE_INT, ESPM_VALUE_FLOAT,
+                                        ESPM_VALUE_BOOL};
+  for (size_t t = 0; t < 3; t++) {
+    espm_device_init(&dev, "robot-1", ID, FW);
+    tel_rpm = INT32_MAX;
+    tel_temp = FLT_MAX;
+    tel_door = true;
+    for (int i = 0; i < ESPM_MAX_ENTRIES; i++) {
+      char name[ESPM_MAX_NAME + 1];
+      memset(name, 'n', ESPM_MAX_NAME);
+      name[ESPM_MAX_NAME] = '\0';
+      name[0] = (char)('a' + i % 26);
+      name[1] = (char)('0' + i / 26);
+      enum espm_err err =
+          types[t] == ESPM_VALUE_INT
+              ? espm_device_add_telemetry_int(&dev, name, &tel_rpm)
+          : types[t] == ESPM_VALUE_FLOAT
+              ? espm_device_add_telemetry_float(&dev, name, &tel_temp)
+              : espm_device_add_telemetry_bool(&dev, name, &tel_door);
+      CHECK_ERR(err, ESPM_ERR_OK);
+    }
+    size_t len = send_telemetry_get(77, NULL, 0);
+    CHECK(reply_is_telemetry(len, 77));
+    CHECK(len <= ESPM_MAX_PACKET);
+    CHECK(tel.count == ESPM_MAX_ENTRIES);
+    CHECK(tel.values[31].value.type == types[t]);
+    CHECK(tel.values[31].name.len == ESPM_MAX_NAME);
+  }
+}
+
 int main(void) {
   test_init();
   test_discover();
@@ -1331,6 +1524,11 @@ int main(void) {
   test_config_set_hook_fails();
   test_config_set_repeat();
   test_config_write();
+  test_add_telemetry_errors();
+  test_telemetry_get_values();
+  test_telemetry_get_reads_fresh();
+  test_telemetry_get_nonfinite();
+  test_telemetry_get_biggest();
 
   printf("test_espm_core: %d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;

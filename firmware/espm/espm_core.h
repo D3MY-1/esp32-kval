@@ -44,6 +44,9 @@ struct espm_item {
 typedef bool (*espm_config_save_fn)(const struct espm_entry *key,
                                     const struct espm_value *value, void *ctx);
 
+/* Returns milliseconds since boot. Goes back to 0 after about 49.7 days. */
+typedef uint32_t (*espm_uptime_fn)(void *ctx);
+
 /* The last COMMAND or CONFIG_SET we answered. If the same request comes again,
  * we repeat the ACK and don't run it twice. */
 struct espm_last_ack {
@@ -64,6 +67,8 @@ struct espm_device {
   struct espm_last_ack last_ack;
   espm_config_save_fn config_save; /* NULL: values are not saved */
   void *config_save_ctx;
+  espm_uptime_fn uptime; /* NULL: uptime is always 0 */
+  void *uptime_ctx;
 };
 
 /* Makes one number from the address and port, to tell senders apart. Both are
@@ -113,6 +118,19 @@ enum espm_err espm_device_add_config_string(struct espm_device *dev,
 void espm_device_set_config_save(struct espm_device *dev,
                                  espm_config_save_fn fn, void *ctx);
 
+/* Adds a telemetry value. We read the variable on every request, so it has to
+ * be global or static. */
+enum espm_err espm_device_add_telemetry_int(struct espm_device *dev,
+                                            const char *name, const int32_t *v);
+enum espm_err espm_device_add_telemetry_float(struct espm_device *dev,
+                                              const char *name, const float *v);
+enum espm_err espm_device_add_telemetry_bool(struct espm_device *dev,
+                                             const char *name, const bool *v);
+
+/* Sets the function that returns the uptime. */
+void espm_device_set_uptime(struct espm_device *dev, espm_uptime_fn fn,
+                            void *ctx);
+
 /* Changes a config value without saving it. Used at startup to load saved
  * values. */
 enum espm_status espm_device_config_write(struct espm_device *dev,
@@ -126,6 +144,7 @@ enum espm_status espm_device_config_write(struct espm_device *dev,
  * DISCOVER, IDENTIFY -> ANNOUNCE
  * COMMAND            -> ACK
  * CONFIG_GET         -> CONFIG_VALUE, or ACK if something is wrong
- * CONFIG_SET         -> ACK */
+ * CONFIG_SET         -> ACK
+ * TELEMETRY_GET      -> TELEMETRY, or ACK if something is wrong */
 size_t espm_handle(struct espm_device *dev, uint32_t sender, const uint8_t *in,
                    size_t in_len, uint8_t *out, size_t out_size);

@@ -198,6 +198,44 @@ void espm_device_set_config_save(struct espm_device *dev,
   dev->config_save_ctx = ctx;
 }
 
+static enum espm_err add_telemetry(struct espm_device *dev, const char *name,
+                                   enum espm_value_type type, const void *ptr) {
+  if (ptr == NULL) {
+    return ESPM_ERR_KIND;
+  }
+  enum espm_err err = espm_device_add(dev, name, ESPM_KIND_TELEMETRY, type);
+  if (err != ESPM_ERR_OK) {
+    return err;
+  }
+  struct espm_item *item = &dev->items[dev->item_count - 1];
+  memset(&item->u, 0, sizeof(item->u));
+  item->u.telemetry.ptr = ptr;
+  return ESPM_ERR_OK;
+}
+
+enum espm_err espm_device_add_telemetry_int(struct espm_device *dev,
+                                            const char *name,
+                                            const int32_t *v) {
+  return add_telemetry(dev, name, ESPM_VALUE_INT, v);
+}
+
+enum espm_err espm_device_add_telemetry_float(struct espm_device *dev,
+                                              const char *name,
+                                              const float *v) {
+  return add_telemetry(dev, name, ESPM_VALUE_FLOAT, v);
+}
+
+enum espm_err espm_device_add_telemetry_bool(struct espm_device *dev,
+                                             const char *name, const bool *v) {
+  return add_telemetry(dev, name, ESPM_VALUE_BOOL, v);
+}
+
+void espm_device_set_uptime(struct espm_device *dev, espm_uptime_fn fn,
+                            void *ctx) {
+  dev->uptime = fn;
+  dev->uptime_ctx = ctx;
+}
+
 static enum espm_status config_read(const struct espm_item *item,
                                     struct espm_value *out) {
   const void *ptr = item->u.config.ptr;
@@ -406,6 +444,68 @@ static bool handle_config_get(const struct espm_device *dev,
                                  &pkt->length) == ESPM_ERR_OK;
 }
 
+static bool telemetry_read(const struct espm_item *item,
+                           struct espm_value *out) {
+  const void *ptr = item->u.telemetry.ptr;
+  if (ptr == NULL) {
+    return false;
+  }
+
+  out->type = item->entry.type;
+  switch (out->type) {
+  case ESPM_VALUE_INT:
+    out->u.i = *(const int32_t *)ptr;
+    break;
+  case ESPM_VALUE_FLOAT:
+    out->u.f = *(const float *)ptr;
+    break;
+  case ESPM_VALUE_BOOL:
+    out->u.b = *(const bool *)ptr;
+    break;
+  default:
+    return false;
+  }
+  return espm_value_valid(out);
+}
+
+static bool handle_telemetry_get(const struct espm_device *dev,
+                                 struct espm_packet *pkt) {
+  if (pkt->length != 0) {
+    return false; /* should be empty */
+  }
+
+  uint8_t count = 0;
+  for (uint8_t i = 0; i < dev->item_count; i++) {
+    if (dev->items[i].entry.kind == ESPM_KIND_TELEMETRY) {
+      count++;
+    }
+  }
+
+  uint32_t uptime = dev->uptime != NULL ? dev->uptime(dev->uptime_ctx) : 0;
+  struct writer write = {
+      .buf = pkt->payload, .len = ESPM_MAX_PAYLOAD, .pos = 0};
+  if (!espm_telemetry_head_write(&write, uptime, count)) {
+    return build_ack(pkt, ESPM_STATUS_HANDLER_FAILED);
+  }
+
+  for (uint8_t i = 0; i < dev->item_count; i++) {
+    const struct espm_item *item = &dev->items[i];
+    if (item->entry.kind != ESPM_KIND_TELEMETRY) {
+      continue;
+    }
+    struct espm_value v;
+    if (!telemetry_read(item, &v) ||
+        !espm_name_write(&write, &item->entry.name) ||
+        !espm_value_write(&write, &v)) {
+      return build_ack(pkt, ESPM_STATUS_HANDLER_FAILED);
+    }
+  }
+
+  pkt->type = ESPM_TELEMETRY;
+  pkt->length = (uint16_t)write.pos;
+  return true;
+}
+
 static bool build_announce(const struct espm_device *dev,
                            struct espm_packet *pkt) {
 
@@ -456,6 +556,10 @@ size_t espm_handle(struct espm_device *dev, uint32_t sender, const uint8_t *in,
 
   case ESPM_CONFIG_SET:
     reply = handle_acked(dev, sender, &pkt, run_config_set);
+    break;
+
+  case ESPM_TELEMETRY_GET:
+    reply = handle_telemetry_get(dev, &pkt);
     break;
 
   default:
