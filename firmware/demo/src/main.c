@@ -6,6 +6,7 @@
 
 #include "driver/gpio.h"
 #include "esp_event.h"
+#include "esp_system.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
@@ -30,6 +31,10 @@ static TaskHandle_t s_led_task;
 
 /* Telemetry values. The library reads them when someone asks. */
 static int32_t s_uptime_s;
+static int32_t s_free_heap;
+static int32_t s_rssi;     /* WiFi signal in dBm, 0 until known */
+static int32_t s_commands; /* commands since boot */
+static bool s_led;         /* is the LED on now */
 
 /* Setting: how long the LED stays on and off in a blink, in ms. */
 static int32_t s_blink_ms = 200;
@@ -44,6 +49,7 @@ static char s_label[33] = "demo board";
 static enum espm_status led_on(const struct espm_value *arg, void *ctx) {
   (void)arg;
   (void)ctx;
+  s_commands++;
   xTaskNotify(s_led_task, LED_SET | 1, eSetValueWithOverwrite);
   return ESPM_STATUS_OK;
 }
@@ -51,17 +57,24 @@ static enum espm_status led_on(const struct espm_value *arg, void *ctx) {
 static enum espm_status led_off(const struct espm_value *arg, void *ctx) {
   (void)arg;
   (void)ctx;
+  s_commands++;
   xTaskNotify(s_led_task, LED_SET | 0, eSetValueWithOverwrite);
   return ESPM_STATUS_OK;
 }
 
 static enum espm_status blink(const struct espm_value *arg, void *ctx) {
   (void)ctx;
+  s_commands++;
   if (arg->u.i < 1 || arg->u.i > BLINK_MAX) {
     return ESPM_STATUS_BAD_VALUE;
   }
   xTaskNotify(s_led_task, (uint32_t)arg->u.i, eSetValueWithOverwrite);
   return ESPM_STATUS_OK;
+}
+
+static void led_set(uint32_t level) {
+  gpio_set_level(LED_GPIO, level);
+  s_led = level != 0;
 }
 
 /* Controls the LED. A new command stops the current blinking. */
@@ -75,15 +88,15 @@ static void led_task(void *arg) {
     if (xTaskNotifyWait(0, 0, &msg, wait) == pdTRUE) {
       if (msg & LED_SET) {
         left = 0;
-        gpio_set_level(LED_GPIO, msg & 1);
+        led_set(msg & 1);
       } else {
         left = msg * 2; /* on + off for each blink */
-        gpio_set_level(LED_GPIO, 0);
+        led_set(0);
       }
       continue;
     }
     left--; /* odd = on, so it ends off */
-    gpio_set_level(LED_GPIO, left % 2);
+    led_set(left % 2);
   }
 }
 
@@ -172,6 +185,18 @@ void app_main(void) {
     err = espm_telemetry_int("uptime_s", &s_uptime_s);
   }
   if (err == ESPM_ERR_OK) {
+    err = espm_telemetry_int("free_heap", &s_free_heap);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_telemetry_int("rssi", &s_rssi);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_telemetry_int("commands", &s_commands);
+  }
+  if (err == ESPM_ERR_OK) {
+    err = espm_telemetry_bool("led", &s_led);
+  }
+  if (err == ESPM_ERR_OK) {
     err = espm_start();
   }
   if (err != ESPM_ERR_OK) {
@@ -182,6 +207,11 @@ void app_main(void) {
   /* The library runs in its own task, so here we just update telemetry. */
   for (;;) {
     s_uptime_s = (int32_t)(esp_timer_get_time() / 1000000);
+    s_free_heap = (int32_t)esp_get_free_heap_size();
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+      s_rssi = ap.rssi; /* else keep the last value */
+    }
     vTaskDelay(pdMS_TO_TICKS(1000));
   }
 }
