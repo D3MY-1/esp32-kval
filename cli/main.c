@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,6 +30,10 @@
 
 #define TRY_MS 300 /* how long we wait for a reply */
 #define TRIES 4    /* 1 send + 3 resends */
+
+/* Limits for the watch interval */
+#define WATCH_MIN_MS 100
+#define WATCH_MAX_MS 60000
 
 /* Exit codes */
 #define EXIT_OK 0
@@ -50,6 +55,7 @@ static void usage(void) {
           "       espm config get <target> <key>\n"
           "       espm config set [-t none|int|float|bool|string] <target> "
           "<key> <value>\n"
+          "       espm watch [-n count] <target> [interval_ms]\n"
           "       espm ls\n"
           "\n"
           "<target> is an IPv4 address or a device name from the cache\n"
@@ -58,6 +64,9 @@ static void usage(void) {
           "announces for the command or key; -t skips that lookup and sends\n"
           "the value with this type.\n"
           "config get prints the value only.\n"
+          "watch polls telemetry every interval_ms (default 1000, 100-60000)\n"
+          "and prints one line per poll, until Ctrl-C or -n polls; a lost\n"
+          "reply is not retried. It exits 0 if any telemetry arrived.\n"
           "exit codes: 0 OK, 1 usage, 2 no reply or device not found,\n"
           "3 ACK with an error status\n");
 }
@@ -86,6 +95,55 @@ static bool fill_addr(const char *ip, struct sockaddr_in *dst) {
   return inet_pton(AF_INET, ip, &dst->sin_addr) == 1;
 }
 
+static volatile sig_atomic_t s_stop;
+
+/* Waits for the reply to our request and ignores everything else. Returns 1 if
+ * we got it, 0 on timeout or Ctrl-C, -1 on an error. */
+static int wait_reply(int fd, const struct sockaddr_in *dst, uint16_t seq,
+                      enum espm_type want, long deadline,
+                      struct espm_packet *resp) {
+  for (;;) {
+    long left = deadline - now_ms();
+    if (left <= 0) {
+      return 0;
+    }
+
+    struct pollfd p = {.fd = fd, .events = POLLIN};
+    int r = poll(&p, 1, (int)left);
+    if (r < 0) {
+      if (errno == EINTR) {
+        if (s_stop) {
+          return 0;
+        }
+        continue;
+      }
+      perror("poll");
+      return -1;
+    }
+    if (r == 0) {
+      return 0;
+    }
+
+    uint8_t buf[ESPM_MAX_PACKET];
+    struct sockaddr_in from;
+    socklen_t fromlen = sizeof from;
+    ssize_t n =
+        recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
+    if (n < 0) {
+      perror("recvfrom");
+      continue;
+    }
+
+    if (from.sin_addr.s_addr != dst->sin_addr.s_addr ||
+        from.sin_port != dst->sin_port ||
+        espm_packet_decode(resp, buf, (size_t)n) != ESPM_ERR_OK ||
+        resp->seq != seq || (resp->type != want && resp->type != ESPM_ACK)) {
+      continue;
+    }
+    return 1;
+  }
+}
+
 /* Sends a request and waits for the reply. Tries up to 4 times with the same
  * seq. */
 static int request(int fd, const struct sockaddr_in *dst,
@@ -105,43 +163,11 @@ static int request(int fd, const struct sockaddr_in *dst,
       return EXIT_USAGE;
     }
 
-    long deadline = now_ms() + TRY_MS;
-    for (;;) {
-      long left = deadline - now_ms();
-      if (left <= 0) {
-        break;
-      }
-
-      struct pollfd p = {.fd = fd, .events = POLLIN};
-      int r = poll(&p, 1, (int)left);
-      if (r < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        perror("poll");
-        return EXIT_USAGE;
-      }
-      if (r == 0) {
-        break;
-      }
-
-      uint8_t buf[ESPM_MAX_PACKET];
-      struct sockaddr_in from;
-      socklen_t fromlen = sizeof from;
-      ssize_t n =
-          recvfrom(fd, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen);
-      if (n < 0) {
-        perror("recvfrom");
-        continue;
-      }
-
-      if (from.sin_addr.s_addr != dst->sin_addr.s_addr ||
-          from.sin_port != dst->sin_port ||
-          espm_packet_decode(resp, buf, (size_t)n) != ESPM_ERR_OK ||
-          resp->seq != req->seq ||
-          (resp->type != want && resp->type != ESPM_ACK)) {
-        continue;
-      }
+    int r = wait_reply(fd, dst, req->seq, want, now_ms() + TRY_MS, resp);
+    if (r < 0) {
+      return EXIT_USAGE;
+    }
+    if (r > 0) {
       return EXIT_OK;
     }
   }
@@ -764,6 +790,176 @@ static int cmd_config(int argc, char **argv) {
   return EXIT_USAGE;
 }
 
+static void on_sigint(int sig) {
+  (void)sig;
+  s_stop = 1;
+}
+
+static void sleep_until(long deadline) {
+  long left;
+  while (!s_stop && (left = deadline - now_ms()) > 0) {
+    poll(NULL, 0, (int)left);
+  }
+}
+
+static void print_telemetry(const struct espm_telemetry *t) {
+  printf("up %.1fs", t->uptime_ms / 1000.0);
+  for (int i = 0; i < t->count; i++) {
+    const struct espm_named_value *nv = &t->values[i];
+    char text[ESPM_MAX_STRING + 32];
+    if (nv->value.type == ESPM_VALUE_FLOAT) {
+      /* 6 digits are enough here */
+      snprintf(text, sizeof text, "%g", (double)nv->value.u.f);
+    } else {
+      format_value(&nv->value, text, sizeof text);
+    }
+    printf(nv->value.type == ESPM_VALUE_STRING ? "  %s=\"%s\"" : "  %s=%s",
+           nv->name.value, text);
+  }
+}
+
+/* Prints one line of telemetry per interval. Lost replies aren't resent. */
+static int cmd_watch(int argc, char **argv) {
+  int i = 1;
+  long polls = 0; /* 0: until Ctrl-C */
+  if (i < argc && strcmp(argv[i], "-n") == 0) {
+    char *end = NULL;
+    errno = 0;
+    if (i + 1 < argc) {
+      polls = strtol(argv[i + 1], &end, 10);
+    }
+    if (end == NULL || *end != '\0' || errno == ERANGE || polls < 1) {
+      fprintf(stderr, "-n needs a count of at least 1\n");
+      return EXIT_USAGE;
+    }
+    i += 2;
+  }
+  if (argc - i < 1 || argc - i > 2) {
+    usage();
+    return EXIT_USAGE;
+  }
+
+  const char *target = argv[i];
+  long interval = 1000;
+  if (argc - i == 2) {
+    char *end;
+    errno = 0;
+    interval = strtol(argv[i + 1], &end, 10);
+    if (*end != '\0' || errno == ERANGE || interval < WATCH_MIN_MS ||
+        interval > WATCH_MAX_MS) {
+      fprintf(stderr, "interval_ms must be %d-%d\n", WATCH_MIN_MS,
+              WATCH_MAX_MS);
+      return EXIT_USAGE;
+    }
+  }
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    perror("socket");
+    return EXIT_USAGE;
+  }
+
+  uint16_t seq = new_seq();
+  struct sockaddr_in dst;
+  struct espm_announce ann;
+  bool have_ann;
+  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  if (rc != EXIT_OK) {
+    close(fd);
+    return rc;
+  }
+
+  /* no SA_RESTART, so Ctrl-C also stops the waiting */
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_sigint;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGINT, &sa, NULL);
+
+  /* about 3.5 KB, so not on the stack */
+  static struct espm_telemetry t;
+  bool have_uptime = false;
+  uint32_t last_uptime = 0;
+  int got_telemetry = 0, got_ack = 0;
+  rc = EXIT_OK;
+
+  long next = now_ms();
+  for (long n = 0; !s_stop && (polls == 0 || n < polls); n++) {
+    struct espm_packet req = {.type = ESPM_TELEMETRY_GET, .seq = seq++};
+    uint8_t out[ESPM_MAX_PACKET];
+    size_t out_len;
+    if (espm_packet_encode(&req, out, sizeof out, &out_len) != ESPM_ERR_OK ||
+        sendto(fd, out, out_len, 0, (const struct sockaddr *)&dst,
+               sizeof dst) < 0) {
+      perror("sendto");
+      rc = EXIT_USAGE;
+      break;
+    }
+
+    long deadline = next + interval;
+    struct espm_packet resp;
+    int r = wait_reply(fd, &dst, req.seq, ESPM_TELEMETRY, deadline, &resp);
+    if (r < 0) {
+      rc = EXIT_USAGE;
+      break;
+    }
+    if (s_stop) {
+      break;
+    }
+
+    char stamp[16];
+    time_t wall = time(NULL);
+    struct tm tm;
+    localtime_r(&wall, &tm);
+    strftime(stamp, sizeof stamp, "%H:%M:%S", &tm);
+
+    enum espm_status status;
+    if (r == 0) {
+      printf("%s  (no reply)\n", stamp);
+    } else if (resp.type == ESPM_ACK) {
+      if (espm_ack_decode(&status, resp.payload, resp.length) == ESPM_ERR_OK) {
+        printf("%s  %s\n", stamp, status_names[status]);
+        got_ack++;
+      } else {
+        printf("%s  (bad ACK)\n", stamp);
+      }
+    } else if (espm_telemetry_decode(&t, resp.payload, resp.length) !=
+               ESPM_ERR_OK) {
+      printf("%s  (bad TELEMETRY)\n", stamp);
+    } else {
+      if (have_uptime && t.uptime_ms < last_uptime) {
+        printf("-- device rebooted (up %.1fs -> %.1fs)\n",
+               last_uptime / 1000.0, t.uptime_ms / 1000.0);
+      }
+      have_uptime = true;
+      last_uptime = t.uptime_ms;
+      got_telemetry++;
+      printf("%s  ", stamp);
+      print_telemetry(&t);
+      printf("\n");
+    }
+    fflush(stdout);
+
+    /* No wait after the last one. If we're late, start counting from now. */
+    if (polls == 0 || n + 1 < polls) {
+      sleep_until(deadline);
+    }
+    next = deadline;
+    if (now_ms() > next) {
+      next = now_ms();
+    }
+  }
+  close(fd);
+
+  if (rc != EXIT_OK) {
+    return rc;
+  }
+  if (got_telemetry > 0) {
+    return EXIT_OK;
+  }
+  return got_ack > 0 ? EXIT_ACK_ERROR : EXIT_NO_REPLY;
+}
+
 static int cmd_discover(int argc, char **argv) {
   const char *bcast = argc > 1 ? argv[1] : "255.255.255.255";
 
@@ -858,6 +1054,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "config") == 0) {
     return cmd_config(argc - 1, argv + 1);
+  }
+  if (strcmp(argv[1], "watch") == 0) {
+    return cmd_watch(argc - 1, argv + 1);
   }
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
     usage();
