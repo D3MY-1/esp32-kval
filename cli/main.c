@@ -56,10 +56,17 @@ static void usage(void) {
           "       espm config set [-t none|int|float|bool|string] <target> "
           "<key> <value>\n"
           "       espm watch [-n count] <target> [interval_ms]\n"
+          "       espm info <target>\n"
           "       espm ls\n"
+          "       espm -h | --help\n"
           "\n"
           "<target> is an IPv4 address or a device name from the cache\n"
           "(espm discover fills it, espm ls shows it).\n"
+          "discover broadcasts DISCOVER (default 255.255.255.255), prints\n"
+          "every device that answers and updates the cache.\n"
+          "info prints the device's name, IP, fw version and id, then its\n"
+          "commands, config keys and telemetry with their types.\n"
+          "ls prints the cache, newest first.\n"
           "send, config set: the value is parsed by the type the device\n"
           "announces for the command or key; -t skips that lookup and sends\n"
           "the value with this type.\n"
@@ -960,6 +967,82 @@ static int cmd_watch(int argc, char **argv) {
   return got_ack > 0 ? EXIT_ACK_ERROR : EXIT_NO_REPLY;
 }
 
+static void print_group(const struct espm_announce *ann,
+                        enum espm_kind_type kind, const char *heading,
+                        int width) {
+  printf("%s\n", heading);
+  int shown = 0;
+  for (int i = 0; i < ann->entry_count; i++) {
+    const struct espm_entry *e = &ann->entries[i];
+    if (e->kind != kind) {
+      continue;
+    }
+    const char *type = e->type < ESPM_VALUE_COUNT ? type_names[e->type] : "?";
+    if (kind == ESPM_KIND_COMMAND && e->type == ESPM_VALUE_NONE) {
+      type = "(no argument)";
+    }
+    printf("  %-*s  %s\n", width, e->name.value, type);
+    shown++;
+  }
+  if (shown == 0) {
+    printf("  (none)\n");
+  }
+}
+
+static void print_info(const struct espm_announce *ann, const char *ip) {
+  char hex[ID_HEX_SIZE];
+  id_hex(ann->id, hex);
+  printf("%s  %s  fw %u.%u.%u  id %s\n", ann->name.value, ip,
+         ann->fw_version.major, ann->fw_version.minor, ann->fw_version.patch,
+         hex);
+
+  int width = 0;
+  for (int i = 0; i < ann->entry_count; i++) {
+    if (ann->entries[i].name.len > width) {
+      width = ann->entries[i].name.len;
+    }
+  }
+  print_group(ann, ESPM_KIND_COMMAND, "commands:", width);
+  print_group(ann, ESPM_KIND_CONFIG, "config:", width);
+  print_group(ann, ESPM_KIND_TELEMETRY, "telemetry:", width);
+}
+
+static int cmd_info(int argc, char **argv) {
+  if (argc != 2) {
+    usage();
+    return EXIT_USAGE;
+  }
+
+  int fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) {
+    perror("socket");
+    return EXIT_USAGE;
+  }
+
+  uint16_t seq = new_seq();
+  struct sockaddr_in dst;
+  struct espm_announce ann;
+  bool have_ann;
+  int rc = resolve_target(fd, argv[1], &dst, &seq, &ann, &have_ann);
+
+  char ip[INET_ADDRSTRLEN];
+  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
+
+  if (rc == EXIT_OK && !have_ann) {
+    rc = identify(fd, &dst, seq++, &ann);
+    if (rc == EXIT_NO_REPLY) {
+      fprintf(stderr, "no reply from %s\n", ip);
+    }
+  }
+  close(fd);
+  if (rc != EXIT_OK) {
+    return rc;
+  }
+
+  print_info(&ann, ip);
+  return EXIT_OK;
+}
+
 static int cmd_discover(int argc, char **argv) {
   const char *bcast = argc > 1 ? argv[1] : "255.255.255.255";
 
@@ -1057,6 +1140,9 @@ int main(int argc, char **argv) {
   }
   if (strcmp(argv[1], "watch") == 0) {
     return cmd_watch(argc - 1, argv + 1);
+  }
+  if (strcmp(argv[1], "info") == 0) {
+    return cmd_info(argc - 1, argv + 1);
   }
   if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0) {
     usage();
