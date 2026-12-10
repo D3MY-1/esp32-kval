@@ -1,14 +1,18 @@
 /* ESPM demo for ESP-IDF: connects to WiFi, then adds a few commands, settings
- * and telemetry values. */
+ * and telemetry values.
+ *
+ * The name is demo- plus the end of the MAC, like demo-bf60. To pick your own,
+ * build with -DDEVICE_NAME=\"robot-1\". */
 
 #include "espm.h"
 #include "wifi_secrets.h"
 
 #include "driver/gpio.h"
 #include "esp_event.h"
-#include "esp_system.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -16,6 +20,7 @@
 #include "freertos/task.h"
 #include "nvs_flash.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define GOT_IP_BIT BIT0
@@ -124,6 +129,20 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id,
   }
 }
 
+static const char *device_name(void) {
+#ifdef DEVICE_NAME
+  return DEVICE_NAME;
+#else
+  static char name[sizeof "demo-xxxx"];
+  uint8_t mac[6] = {0};
+  if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+    ESP_LOGW(TAG, "cannot read the MAC, name is demo-0000");
+  }
+  snprintf(name, sizeof name, "demo-%02x%02x", mac[4], mac[5]);
+  return name;
+#endif
+}
+
 static void wifi_connect(void) {
   esp_err_t err = nvs_flash_init();
   if (err == ESP_ERR_NVS_NO_FREE_PAGES ||
@@ -165,7 +184,9 @@ void app_main(void) {
   led_init();
   wifi_connect();
 
-  enum espm_err err = espm_init("demo-1", (struct espm_fw_version){0, 1, 0});
+  const char *name = device_name();
+  ESP_LOGI(TAG, "device name \"%s\"", name);
+  enum espm_err err = espm_init(name, (struct espm_fw_version){0, 1, 0});
   if (err == ESPM_ERR_OK) {
     err = espm_on_command("led_on", ESPM_VALUE_NONE, led_on, NULL);
   }
