@@ -1,5 +1,6 @@
 # Build output (host tests, CLI)
 bin/
+tests/bin-san/
 *.o
 *.a
 *.d
