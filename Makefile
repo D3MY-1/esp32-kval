@@ -1,7 +1,7 @@
 CFLAGS = -std=c11 -Wall -Wextra -Iprotocol
 TEST_BIN = tests/bin
 
-TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload $(TEST_BIN)/test_espm_core $(TEST_BIN)/test_cache
+TESTS = $(TEST_BIN)/test_crc32 $(TEST_BIN)/test_packet $(TEST_BIN)/test_payload $(TEST_BIN)/test_espm_core $(TEST_BIN)/test_cache $(TEST_BIN)/test_robust
 
 .PHONY: test check-espm-h cli clean
 
@@ -29,6 +29,9 @@ $(TEST_BIN)/test_espm_core: tests/test_espm_core.c $(ESPM_CORE) firmware/espm/*.
 
 $(TEST_BIN)/test_cache: tests/test_cache.c cli/cache.c cli/cache.h protocol/payload.c protocol/*.h | $(TEST_BIN)
 	$(CC) $(CFLAGS) -Icli -o $@ tests/test_cache.c cli/cache.c protocol/payload.c
+
+$(TEST_BIN)/test_robust: tests/test_robust.c $(ESPM_CORE) firmware/espm/*.h protocol/*.h | $(TEST_BIN)
+	$(CC) $(CFLAGS) -o $@ tests/test_robust.c $(ESPM_CORE)
 
 cli: bin/espm
 
