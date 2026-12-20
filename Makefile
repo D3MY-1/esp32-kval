@@ -46,8 +46,8 @@ sanitize:
 
 cli: bin/espm
 
-bin/espm: cli/main.c cli/cache.c cli/cache.h protocol/packet.c protocol/payload.c protocol/*.h | bin
-	$(CC) $(CFLAGS) -o $@ cli/main.c cli/cache.c protocol/packet.c protocol/payload.c
+bin/espm: cli/main.c cli/net.c cli/net.h cli/cache.c cli/cache.h protocol/packet.c protocol/payload.c protocol/*.h | bin
+	$(CC) $(CFLAGS) -o $@ cli/main.c cli/net.c cli/cache.c protocol/packet.c protocol/payload.c
 
 $(TEST_BIN) bin:
 	mkdir -p $@
