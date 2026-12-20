@@ -332,21 +332,6 @@ static void print_name_clash(const struct espm_cache *c, const char *name,
   fprintf(stderr, "use the IP\n");
 }
 
-static void print_not_found(const struct espm_cache *c, const char *name,
-                            const struct espm_cache_entry *before) {
-  fprintf(stderr, "device \"%s\" not found", name);
-  for (int i = 0; before != NULL && i < c->count; i++) {
-    const struct espm_cache_entry *e = &c->entries[i];
-    if (memcmp(e->id, before->id, ESPM_ID_SIZE) == 0 &&
-        strcmp(e->name.value, name) != 0) {
-      char hex[ID_HEX_SIZE];
-      id_hex(e->id, hex);
-      fprintf(stderr, " (id %s is now \"%s\")", hex, e->name.value);
-    }
-  }
-  fprintf(stderr, "\n");
-}
-
 /* Finds the device typed. An IP is used as it is. For a name we try the IP
  * from the cache, and if that's not the right device any more, we search the
  * network once. */
@@ -371,10 +356,9 @@ static int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
   int count = 0;
   const struct espm_cache_entry *hit =
       espm_cache_find_name(&cache, target, &count);
-  bool was_cached = hit != NULL;
   struct espm_cache_entry before;
   memset(&before, 0, sizeof before);
-  if (was_cached) {
+  if (hit != NULL) {
     before = *hit;
   }
   if (count == 1 && identify_check(fd, &before, seq, &cache, dst, ann)) {
@@ -415,7 +399,7 @@ static int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
     print_name_clash(&cache, target, start);
     return EXIT_USAGE;
   }
-  print_not_found(&cache, target, was_cached ? &before : NULL);
+  fprintf(stderr, "device \"%s\" not found\n", target);
   return EXIT_NO_REPLY;
 }
 
