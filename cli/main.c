@@ -10,8 +10,6 @@
 #include <string.h>
 #include <time.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -219,38 +217,25 @@ static int send_acked(const char *target, enum espm_type type,
     return EXIT_USAGE;
   }
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
-    return EXIT_USAGE;
-  }
-
-  uint16_t seq = new_seq();
-  struct sockaddr_in dst;
-  struct espm_announce ann;
-  bool have_ann = false;
-  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  struct target t;
+  int rc = open_target(target, &t);
   if (rc != EXIT_OK) {
-    close(fd);
     return rc;
   }
 
-  char ip[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
-
   /* a name lookup already got this, an IP didn't */
   enum espm_value_type vtype = forced_type;
-  if (!forced && !have_ann) {
-    rc = identify(fd, &dst, seq++, &ann);
+  if (!forced && !t.have_ann) {
+    rc = identify(t.fd, &t.dst, t.seq++, &t.ann);
   }
   if (rc == EXIT_OK && !forced) {
-    vtype = entry_type(&ann, kind, name, value);
+    vtype = entry_type(&t.ann, kind, name, value);
   }
   if (rc == EXIT_OK && !parse_value(vtype, value, &nv.value)) {
     rc = EXIT_USAGE;
   }
 
-  struct espm_packet req = {.type = type, .seq = seq};
+  struct espm_packet req = {.type = type, .seq = t.seq};
   if (rc == EXIT_OK &&
       espm_named_value_encode(&nv, req.payload, sizeof req.payload,
                               &req.length) != ESPM_ERR_OK) {
@@ -260,17 +245,17 @@ static int send_acked(const char *target, enum espm_type type,
 
   struct espm_packet resp;
   if (rc == EXIT_OK) {
-    rc = request(fd, &dst, &req, ESPM_ACK, &resp);
+    rc = request(t.fd, &t.dst, &req, ESPM_ACK, &resp);
   }
-  close(fd);
+  close(t.fd);
 
   if (rc == EXIT_NO_REPLY) {
-    fprintf(stderr, "no reply from %s\n", ip);
+    fprintf(stderr, "no reply from %s\n", t.ip);
   }
   if (rc != EXIT_OK) {
     return rc;
   }
-  return print_ack(&resp, ip);
+  return print_ack(&resp, t.ip);
 }
 
 static int cmd_send(int argc, char **argv) {
@@ -297,26 +282,13 @@ static int config_get(const char *target, const char *key) {
     return EXIT_USAGE;
   }
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
-    return EXIT_USAGE;
-  }
-
-  uint16_t seq = new_seq();
-  struct sockaddr_in dst;
-  struct espm_announce ann;
-  bool have_ann;
-  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  struct target t;
+  int rc = open_target(target, &t);
   if (rc != EXIT_OK) {
-    close(fd);
     return rc;
   }
 
-  char ip[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
-
-  struct espm_packet req = {.type = ESPM_CONFIG_GET, .seq = seq};
+  struct espm_packet req = {.type = ESPM_CONFIG_GET, .seq = t.seq};
   if (espm_name_encode(&name, req.payload, sizeof req.payload, &req.length) !=
       ESPM_ERR_OK) {
     fprintf(stderr, "request encode failed\n");
@@ -325,18 +297,18 @@ static int config_get(const char *target, const char *key) {
 
   struct espm_packet resp;
   if (rc == EXIT_OK) {
-    rc = request(fd, &dst, &req, ESPM_CONFIG_VALUE, &resp);
+    rc = request(t.fd, &t.dst, &req, ESPM_CONFIG_VALUE, &resp);
     if (rc == EXIT_NO_REPLY) {
-      fprintf(stderr, "no reply from %s\n", ip);
+      fprintf(stderr, "no reply from %s\n", t.ip);
     }
   }
-  close(fd);
+  close(t.fd);
   if (rc != EXIT_OK) {
     return rc;
   }
 
   if (resp.type == ESPM_ACK) {
-    rc = print_ack(&resp, ip);
+    rc = print_ack(&resp, t.ip);
     /* we got an ACK, so there's no value */
     return rc == EXIT_OK ? EXIT_NO_REPLY : rc;
   }
@@ -345,7 +317,7 @@ static int config_get(const char *target, const char *key) {
   if (espm_named_value_decode(&nv, resp.payload, resp.length) != ESPM_ERR_OK ||
       nv.name.len != name.len ||
       memcmp(nv.name.value, name.value, name.len) != 0) {
-    fprintf(stderr, "bad CONFIG_VALUE reply from %s\n", ip);
+    fprintf(stderr, "bad CONFIG_VALUE reply from %s\n", t.ip);
     return EXIT_NO_REPLY;
   }
 
@@ -446,19 +418,9 @@ static int cmd_watch(int argc, char **argv) {
     }
   }
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
-    return EXIT_USAGE;
-  }
-
-  uint16_t seq = new_seq();
-  struct sockaddr_in dst;
-  struct espm_announce ann;
-  bool have_ann;
-  int rc = resolve_target(fd, target, &dst, &seq, &ann, &have_ann);
+  struct target dev;
+  int rc = open_target(target, &dev);
   if (rc != EXIT_OK) {
-    close(fd);
     return rc;
   }
 
@@ -478,12 +440,12 @@ static int cmd_watch(int argc, char **argv) {
 
   long next = now_ms();
   for (long n = 0; !net_stop && (polls == 0 || n < polls); n++) {
-    struct espm_packet req = {.type = ESPM_TELEMETRY_GET, .seq = seq++};
+    struct espm_packet req = {.type = ESPM_TELEMETRY_GET, .seq = dev.seq++};
     uint8_t out[ESPM_MAX_PACKET];
     size_t out_len;
     if (espm_packet_encode(&req, out, sizeof out, &out_len) != ESPM_ERR_OK ||
-        sendto(fd, out, out_len, 0, (const struct sockaddr *)&dst, sizeof dst) <
-            0) {
+        sendto(dev.fd, out, out_len, 0, (const struct sockaddr *)&dev.dst,
+               sizeof dev.dst) < 0) {
       perror("sendto");
       rc = EXIT_USAGE;
       break;
@@ -491,7 +453,8 @@ static int cmd_watch(int argc, char **argv) {
 
     long deadline = next + interval;
     struct espm_packet resp;
-    int r = wait_reply(fd, &dst, req.seq, ESPM_TELEMETRY, deadline, &resp);
+    int r = wait_reply(dev.fd, &dev.dst, req.seq, ESPM_TELEMETRY, deadline,
+                       &resp);
     if (r < 0) {
       rc = EXIT_USAGE;
       break;
@@ -542,7 +505,7 @@ static int cmd_watch(int argc, char **argv) {
       next = now_ms();
     }
   }
-  close(fd);
+  close(dev.fd);
 
   if (rc != EXIT_OK) {
     return rc;
@@ -599,34 +562,25 @@ static int cmd_info(int argc, char **argv) {
     return EXIT_USAGE;
   }
 
-  int fd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (fd < 0) {
-    perror("socket");
-    return EXIT_USAGE;
-  }
-
-  uint16_t seq = new_seq();
-  struct sockaddr_in dst;
-  struct espm_announce ann;
-  bool have_ann;
-  int rc = resolve_target(fd, argv[1], &dst, &seq, &ann, &have_ann);
-
-  char ip[INET_ADDRSTRLEN];
-  inet_ntop(AF_INET, &dst.sin_addr, ip, sizeof ip);
-
-  /* a name lookup already got this, an IP didn't */
-  if (rc == EXIT_OK && !have_ann) {
-    rc = identify(fd, &dst, seq++, &ann);
-    if (rc == EXIT_NO_REPLY) {
-      fprintf(stderr, "no reply from %s\n", ip);
-    }
-  }
-  close(fd);
+  struct target t;
+  int rc = open_target(argv[1], &t);
   if (rc != EXIT_OK) {
     return rc;
   }
 
-  print_info(&ann, ip);
+  /* a name lookup already got this, an IP didn't */
+  if (!t.have_ann) {
+    rc = identify(t.fd, &t.dst, t.seq++, &t.ann);
+    if (rc == EXIT_NO_REPLY) {
+      fprintf(stderr, "no reply from %s\n", t.ip);
+    }
+  }
+  close(t.fd);
+  if (rc != EXIT_OK) {
+    return rc;
+  }
+
+  print_info(&t.ann, t.ip);
   return EXIT_OK;
 }
 

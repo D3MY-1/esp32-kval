@@ -18,6 +18,15 @@
 #define EXIT_NO_REPLY 2
 #define EXIT_ACK_ERROR 3
 
+struct target {
+  int fd;
+  struct sockaddr_in dst;
+  char ip[INET_ADDRSTRLEN];
+  uint16_t seq;
+  struct espm_announce ann;
+  bool have_ann;
+};
+
 extern volatile sig_atomic_t net_stop;
 
 long now_ms(void);
@@ -33,7 +42,4 @@ void id_hex(const uint8_t id[ESPM_ID_SIZE], char out[ID_HEX_SIZE]);
 bool cache_load(struct espm_cache *c);
 void cache_save(const struct espm_cache *c);
 int discover_into(const char *bcast, struct espm_cache *c, bool print);
-int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
-                   uint16_t *seq, struct espm_announce *ann, bool *have_ann);
-uint16_t new_seq(void);
-bool fill_addr(const char *ip, struct sockaddr_in *dst);
+int open_target(const char *target, struct target *t);

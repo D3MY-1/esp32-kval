@@ -31,9 +31,9 @@ long now_ms(void) {
   return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-uint16_t new_seq(void) { return (uint16_t)(time(NULL) ^ getpid()); }
+static uint16_t new_seq(void) { return (uint16_t)(time(NULL) ^ getpid()); }
 
-bool fill_addr(const char *ip, struct sockaddr_in *dst) {
+static bool fill_addr(const char *ip, struct sockaddr_in *dst) {
   memset(dst, 0, sizeof *dst);
   dst->sin_family = AF_INET;
   dst->sin_port = htons(ESPM_PORT);
@@ -41,7 +41,7 @@ bool fill_addr(const char *ip, struct sockaddr_in *dst) {
 }
 
 /* Waits for the reply to our request and ignores everything else. Returns 1 if
- * we got it, 0 if time ran out or you pressed Ctrl-C, -1 on an error. */
+ * we got it, 0 on timeout or Ctrl-C, -1 on an error. */
 int wait_reply(int fd, const struct sockaddr_in *dst, uint16_t seq,
                enum espm_type want, long deadline, struct espm_packet *resp) {
   for (;;) {
@@ -350,9 +350,9 @@ static void print_not_found(const struct espm_cache *c, const char *name,
 /* Finds the device typed. An IP is used as it is. For a name we try the IP
  * from the cache, and if that's not the right device any more, we search the
  * network once. */
-int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
-                   uint16_t *seq, struct espm_announce *ann,
-                   bool *have_ann) {
+static int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
+                          uint16_t *seq, struct espm_announce *ann,
+                          bool *have_ann) {
   *have_ann = false;
   if (fill_addr(target, dst)) {
     return EXIT_OK;
@@ -417,4 +417,22 @@ int resolve_target(int fd, const char *target, struct sockaddr_in *dst,
   }
   print_not_found(&cache, target, was_cached ? &before : NULL);
   return EXIT_NO_REPLY;
+}
+
+int open_target(const char *target, struct target *t) {
+  t->fd = socket(AF_INET, SOCK_DGRAM, 0);
+  if (t->fd < 0) {
+    perror("socket");
+    return EXIT_USAGE;
+  }
+
+  t->seq = new_seq();
+  int rc =
+      resolve_target(t->fd, target, &t->dst, &t->seq, &t->ann, &t->have_ann);
+  if (rc != EXIT_OK) {
+    close(t->fd);
+    return rc;
+  }
+  inet_ntop(AF_INET, &t->dst.sin_addr, t->ip, sizeof t->ip);
+  return EXIT_OK;
 }
